@@ -1,5 +1,5 @@
-# Written by the app-deploy workflow for Deployment 847b4a33-d88d-4d1a-9334-cf68d4e357ba. Do not edit.
-deployment: 847b4a33-d88d-4d1a-9334-cf68d4e357ba
+# Written by the app-deploy workflow for Deployment 97c11cb8-5366-40e5-9620-0b707d0a74d4. Do not edit.
+deployment: 97c11cb8-5366-40e5-9620-0b707d0a74d4
 app:
   controller:
     enabled: true
@@ -73,11 +73,11 @@ app:
       memory: 256Mi
   externalSecrets:
     annotations:
-      force-sync: 847b4a33-d88d-4d1a-9334-cf68d4e357ba
+      force-sync: 97c11cb8-5366-40e5-9620-0b707d0a74d4
   configmap:
     enabled: false
   podAnnotations:
-    opspresso.com/deployment: 847b4a33-d88d-4d1a-9334-cf68d4e357ba
+    agentops.clush.net/deployment: 97c11cb8-5366-40e5-9620-0b707d0a74d4
   nodeSelector:
     kubernetes.io/arch: arm64
   resourceQuota:
