@@ -159,7 +159,7 @@ done
 
 delivery=$(helm template delivery charts/delivery --namespace app-delivery \
   --set registry=nexus.example/runway-images --set artifactRepository=https://nexus.example/repository/runway-artifacts \
-  --set 'apiServer.cidrs={172.20.0.1/32,10.10.114.40/32}')
+  --set 'apiServer.cidrs={172.20.0.1/32}')
 for name in app-build-v2 app-deploy app-remove app-deploy-eb app-remove-eb app-deploy-vmss app-remove-vmss resource-sync env-cleanup; do
   expect "delivery renders WorkflowTemplate $name" "^  name: ${name}$" "$delivery"
 done

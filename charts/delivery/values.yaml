@@ -16,8 +16,10 @@ gitops:
   knownHosts:
     - github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
     - github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
-# The Kubernetes API server: the Service IP and the control plane endpoints (kubectl get endpointslices -n default
-# -l kubernetes.io/service-name=kubernetes). Runner Pods reach only these private addresses, on 443.
+# The Kubernetes API server that runner Pods reach on 443 (the Argo executor reports step results there): only the
+# Service IP of `kubernetes` in the default namespace, the first address of the service CIDR. Pods call this address,
+# and the network policy agent admits them with this rule alone. Do not list the control plane endpoint IPs
+# (endpointslices of that Service): they change whenever EKS replaces the control plane.
 apiServer:
   cidrs: []
 # The Agent Runway ServiceAccount that submits and observes Deliveries.
