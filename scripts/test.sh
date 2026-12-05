@@ -37,10 +37,12 @@ render() {
     --arg image "nexus.example/runway-images/todo@sha256:$2" -f charts/delivery/files/render.jq | yq -p json -o yaml
 }
 DEV_APP='{"runtime":{"port":8080,"health":"/health","build":{"context":".","dockerfile":"Dockerfile"}},"environment":{"replicas":1,"maxReplicas":1,"cpu":"100m","memory":"256Mi","architecture":"arm64","resources":[],"secrets":[],"env":{"LOG_LEVEL":"debug"}},"config":{"PGHOST":"db.app-todo-dev.svc.cluster.local","PGPORT":"5432"}}'
-PROD_APP='{"runtime":{"port":3000,"health":"/healthz","build":{"context":".","dockerfile":"Dockerfile"},"command":["node"],"args":["server.js"]},"environment":{"replicas":2,"maxReplicas":4,"cpu":"250m","memory":"512Mi","architecture":"amd64","resources":[],"secrets":[],"env":{}}}'
+PROD_APP='{"runtime":{"port":3000,"health":"/healthz","build":{"context":".","dockerfile":"Dockerfile"},"command":["node"],"args":["server.js"]},"environment":{"replicas":2,"maxReplicas":4,"scaling":{"enabled":true,"desired":1,"min":2,"max":4,"cpuPercent":73},"cpu":"250m","memory":"512Mi","architecture":"amd64","resources":[],"secrets":[],"env":{}}}'
 if diff -q <(render "$DEV_APP" "$(printf 'a%.0s' $(seq 64))" todo-dev.apps.rovr.dev) tests/app/dev.yaml >/dev/null \
   && diff -q <(render "$PROD_APP" "$(printf 'b%.0s' $(seq 64))" todo.apps.rovr.dev) tests/app/prod.yaml >/dev/null; then
   pass "fixtures are render.jq output"; else fail "fixtures are render.jq output"; fi
+legacy=$(render "$(jq -c 'del(.environment.scaling)' <<<"$PROD_APP")" "$(printf 'b%.0s' $(seq 64))" todo.apps.rovr.dev)
+expect "an in-flight HPA without a scaling policy keeps its CPU target" 'averageUtilization: 70' "$legacy"
 # environment.architecture picks the nodes: a Deployment without it (before Agent Runway V5) has no constraint.
 no_arch=$(render "$(jq -c 'del(.environment.architecture)' <<<"$DEV_APP")" "$(printf 'a%.0s' $(seq 64))" todo-dev.apps.rovr.dev)
 refuse "a declaration without architecture has no nodeSelector" 'nodeSelector' "$no_arch"
@@ -106,6 +108,9 @@ refuse "a values file cannot move the tenant to another domain" 'agrt.dev' "$pro
 refuse "a values file cannot move the namespace" 'namespace: app-other' "$prod"
 refuse "a values file cannot rename the environment" '/agent-runway/eks-demo/[a-z-]+/dev' "$prod"
 expect "maxReplicas above replicas adds an HPA" 'kind: HorizontalPodAutoscaler' "$prod"
+expect "autoscaled Deployment leaves replicas to the HPA" '^true$' "$(yq -r 'select(.kind == "Deployment") | .spec | has("replicas") | not' <<<"$prod")"
+expect "fixed Deployment sets its desired count" '^1$' "$(yq -r 'select(.kind == "Deployment") | .spec.replicas' <<<"$dev")"
+expect "HPA uses the configured CPU target" 'averageUtilization: 73' "$prod"
 expect "HPA keeps the declared minimum" 'minReplicas: 2' "$prod"
 expect "two replicas add a PDB" 'kind: PodDisruptionBudget' "$prod"
 expect "command is set" 'command:' "$prod"
