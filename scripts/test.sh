@@ -41,6 +41,8 @@ PROD_APP='{"runtime":{"port":3000,"health":"/healthz","build":{"context":".","do
 if diff -q <(render "$DEV_APP" "$(printf 'a%.0s' $(seq 64))" todo-dev.apps.rovr.dev) tests/app/dev.yaml >/dev/null \
   && diff -q <(render "$PROD_APP" "$(printf 'b%.0s' $(seq 64))" todo.apps.rovr.dev) tests/app/prod.yaml >/dev/null; then
   pass "fixtures are render.jq output"; else fail "fixtures are render.jq output"; fi
+legacy=$(render "$(jq -c 'del(.environment.scaling)' <<<"$PROD_APP")" "$(printf 'b%.0s' $(seq 64))" todo.apps.rovr.dev)
+expect "an in-flight HPA without a scaling policy keeps its CPU target" 'averageUtilization: 70' "$legacy"
 # environment.architecture picks the nodes: a Deployment without it (before Agent Runway V5) has no constraint.
 no_arch=$(render "$(jq -c 'del(.environment.architecture)' <<<"$DEV_APP")" "$(printf 'a%.0s' $(seq 64))" todo-dev.apps.rovr.dev)
 refuse "a declaration without architecture has no nodeSelector" 'nodeSelector' "$no_arch"

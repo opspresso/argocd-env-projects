@@ -12,7 +12,7 @@
 ($application.runtime) as $r
 | ($application.environment) as $e
 | ($e.maxReplicas // $e.replicas) as $max
-| ($e.scaling // {enabled: ($max > $e.replicas), cpuPercent: 60}) as $scaling
+| ($e.scaling // {enabled: ($max > $e.replicas), cpuPercent: 70}) as $scaling
 | ($application.config // {}) as $config
 | { path: $r.health, port: "http" } as $probe
 | ($e.architecture // null) as $arch

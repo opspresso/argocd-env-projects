@@ -77,7 +77,6 @@ spec:
             rollout=$(rollout)
             min=$(printf '%s' "$APPLICATION" | jq -r '.environment.replicas // 1')
             max=$(printf '%s' "$APPLICATION" | jq -r '.environment.maxReplicas // .environment.replicas // 1')
-            cpu=$(printf '%s' "$APPLICATION" | jq -er '.environment.scaling.cpuPercent // 60 | select(type == "number" and floor == . and . >= 1 and . <= 100)')
             health=$(printf '%s' "$APPLICATION" | jq -r '.runtime.health // "/health"')
             public_ip=$(public_ip)
 
@@ -96,7 +95,7 @@ spec:
               --arg InstancePublicIp "$public_ip" \
               --arg CertificateArn "$(field certificateArn)" --arg HostedZoneId "$(field hostedZoneId)" --arg Host "$HOST" \
               --arg InstanceType "$instance_type" --arg MinSize "$min" --arg MaxSize "$max" \
-              --arg CpuUpper "$cpu" --arg CpuLower "$((cpu / 2))" --arg HealthPath "$health" --arg Rollout "$rollout" --arg SecretsPath "$secrets_path" \
+              --arg HealthPath "$health" --arg Rollout "$rollout" --arg SecretsPath "$secrets_path" \
               --arg SecretsKeyArn "$(field secretsKeyArn)" '$ARGS.named' > /tmp/parameters.json
             assume_target "deploy-${DEPLOYMENT}"
             python3 -I /etc/delivery-scripts/eb-deploy.py /tmp/parameters.json /tmp/bundle.zip /tmp/bootstrap.zip

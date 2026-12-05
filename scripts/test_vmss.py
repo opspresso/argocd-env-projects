@@ -392,6 +392,7 @@ class Deploy(Fixture):
         self.deploy(azure, environ(application=application))
         self.assertEqual(azure.deployed["capacity"]["value"], 4)
         self.assertEqual(azure.deployed["cpuPercent"]["value"], 42)
+        self.assertEqual(azure.deployed["cpuOperator"]["value"], "GreaterThanOrEqual")
         self.deploy(azure)
         self.assertEqual(azure.deployed["capacity"]["value"], 1)
         self.assertFalse(azure.deployed["autoscale"]["value"])
@@ -403,6 +404,8 @@ class Deploy(Fixture):
         self.deploy(azure, environ(application=application))
         autoscale = f"{APPS}/providers/Microsoft.Insights/autoscalesettings/runway-todo-dmz".lower()
         self.assertIn(autoscale, azure.resources)
+        self.assertEqual(azure.deployed["cpuPercent"]["value"], 70)
+        self.assertEqual(azure.deployed["cpuOperator"]["value"], "GreaterThan")
         self.deploy(azure)
         self.assertNotIn(autoscale, azure.resources)
 

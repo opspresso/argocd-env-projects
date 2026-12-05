@@ -71,12 +71,18 @@ def main(application_file, artifact_file, secrets_path, region, account, out, in
     if sum(len((item["option_name"] + item["value"]).encode()) for item in options) > 4096:
         raise ValueError("Elastic Beanstalk environment properties exceed 4096 bytes")
     files = [(".ebextensions/01-environment.config", json.dumps({"option_settings": options}), 0o100644)]
-    if application["environment"].get("scaling", {}).get("enabled"):
-        # The EB trigger options set the threshold; its generated alarm otherwise uses a strict comparison.
+    scaling = application["environment"].get("scaling", {})
+    if scaling.get("enabled"):
+        cpu = scaling["cpuPercent"]
+        if type(cpu) is not int or not 1 <= cpu <= 100:
+            raise ValueError("scaling.cpuPercent must be an integer from 1 to 100")
+        # EB trigger settings select the metric and threshold. The generated high alarm uses a strict comparison.
+        trigger = {"MeasureName": "CPUUtilization", "Unit": "Percent", "Statistic": "Average",
+                   "UpperThreshold": str(cpu), "LowerThreshold": str(cpu // 2)}
         alarm = {"Resources": {"AWSEBCloudwatchAlarmHigh": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
             "ComparisonOperator": "GreaterThanOrEqualToThreshold",
         }}}}
-        files.append((".ebextensions/02-cpu-alarm.config", json.dumps(alarm), 0o100644))
+        files.append((".ebextensions/02-cpu-alarm.config", json.dumps({**alarm, "option_settings": {"aws:autoscaling:trigger": trigger}}), 0o100644))
     if format_ == "jar":
         command = runtime.get("command") or ["java", "-jar", "application.jar"]
         command = [*command, *runtime.get("args", [])]

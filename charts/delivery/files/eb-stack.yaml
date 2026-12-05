@@ -68,16 +68,6 @@ Parameters:
     Type: Number
     MinValue: 1
     MaxValue: 10
-  CpuUpper:
-    Type: Number
-    MinValue: 1
-    MaxValue: 100
-    Default: 60
-  CpuLower:
-    Type: Number
-    MinValue: 0
-    MaxValue: 50
-    Default: 30
   HealthPath:
     Type: String
     AllowedPattern: "^/.*$"
@@ -292,11 +282,6 @@ Resources:
         - { Namespace: aws:ec2:instances, OptionName: InstanceTypes, Value: !Ref InstanceType }
         - { Namespace: aws:autoscaling:asg, OptionName: MinSize, Value: !Ref MinSize }
         - { Namespace: aws:autoscaling:asg, OptionName: MaxSize, Value: !Ref MaxSize }
-        - { Namespace: aws:autoscaling:trigger, OptionName: MeasureName, Value: CPUUtilization }
-        - { Namespace: aws:autoscaling:trigger, OptionName: Unit, Value: Percent }
-        - { Namespace: aws:autoscaling:trigger, OptionName: Statistic, Value: Average }
-        - { Namespace: aws:autoscaling:trigger, OptionName: UpperThreshold, Value: !Ref CpuUpper }
-        - { Namespace: aws:autoscaling:trigger, OptionName: LowerThreshold, Value: !Ref CpuLower }
         - { Namespace: aws:ec2:vpc, OptionName: VPCId, Value: !Ref VpcId }
         - { Namespace: aws:ec2:vpc, OptionName: Subnets, Value: !Join [",", !Ref InstanceSubnets] }
         - { Namespace: aws:ec2:vpc, OptionName: ELBSubnets, Value: !Join [",", !Ref LoadBalancerSubnets] }

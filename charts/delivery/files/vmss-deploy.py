@@ -128,7 +128,7 @@ def plan_of(environ, deploy=True):
     most = settings.get("maxReplicas", replicas)
     if not all(isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 10 for n in (replicas, most)) or replicas > most:
         raise Refused("replicas and maxReplicas must be 1-10 with replicas <= maxReplicas")
-    scaling = settings.get("scaling", {"enabled": most > replicas, "cpuPercent": 60})
+    scaling = settings.get("scaling", {"enabled": most > replicas, "cpuPercent": 70})
     if not isinstance(scaling, dict) or not isinstance(scaling.get("enabled"), bool):
         raise Refused("scaling.enabled must be a boolean")
     cpu = scaling.get("cpuPercent")
@@ -145,6 +145,7 @@ def plan_of(environ, deploy=True):
         "tenant": text("tenantId", UUID.pattern), "java": java, "port": port, "health": health, "size": size,
         "architecture": architecture, "replicas": replicas, "maxReplicas": most, "rollout": rollout,
         "autoscale": scaling["enabled"], "cpuPercent": cpu,
+        "cpuOperator": "GreaterThanOrEqual" if "scaling" in settings else "GreaterThan",
         "artifact": {"sha256": artifact["sha256"], "size": artifact["size"]},
         "runway": {"command": command, "env": plain, "secrets": {name_: secret_name(plan["scope"], project, environment, name_) for name_ in secrets}},
     })
@@ -409,7 +410,7 @@ def template_parameters(plan, identity_id, custom_data, capacity=None):
               "deployment": plan["deployment"], "identityId": identity_id, "subnetId": plan["subnet"], "vmSize": plan["size"],
               "architecture": plan["architecture"], "replicas": plan["replicas"], "maxReplicas": plan["maxReplicas"],
               "capacity": plan["replicas"] if capacity is None else capacity,
-              "autoscale": plan["autoscale"], "cpuPercent": plan["cpuPercent"],
+              "autoscale": plan["autoscale"], "cpuPercent": plan["cpuPercent"], "cpuOperator": plan["cpuOperator"],
               "rollout": plan["rollout"], "healthPath": plan["health"], "customData": custom_data}
     return {key: {"value": value} for key, value in values.items()}
 

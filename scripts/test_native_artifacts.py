@@ -143,7 +143,11 @@ class NativeBundle(unittest.TestCase):
     def test_scale_out_alarm_includes_the_cpu_threshold(self):
         self.application["environment"]["scaling"] = {"enabled": True, "cpuPercent": 47}
         with self.make() as archive:
-            alarm = json.loads(archive.read(".ebextensions/02-cpu-alarm.config"))["Resources"]["AWSEBCloudwatchAlarmHigh"]
+            config = json.loads(archive.read(".ebextensions/02-cpu-alarm.config"))
+            trigger = config["option_settings"]["aws:autoscaling:trigger"]
+            self.assertEqual(trigger, {"MeasureName": "CPUUtilization", "Unit": "Percent", "Statistic": "Average",
+                                       "UpperThreshold": "47", "LowerThreshold": "23"})
+            alarm = config["Resources"]["AWSEBCloudwatchAlarmHigh"]
             self.assertEqual(alarm["Properties"]["ComparisonOperator"], "GreaterThanOrEqualToThreshold")
         self.application["environment"]["scaling"]["enabled"] = False
         with self.make() as archive:
