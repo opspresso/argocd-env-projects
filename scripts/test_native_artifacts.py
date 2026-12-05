@@ -140,6 +140,15 @@ class NativeBundle(unittest.TestCase):
         process = subprocess.run([sys.executable, "runway-launch.py"], cwd=self.root / "expanded", capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(process.stdout), self.application["runtime"]["args"])
 
+    def test_scale_out_alarm_includes_the_cpu_threshold(self):
+        self.application["environment"]["scaling"] = {"enabled": True, "cpuPercent": 47}
+        with self.make() as archive:
+            alarm = json.loads(archive.read(".ebextensions/02-cpu-alarm.config"))["Resources"]["AWSEBCloudwatchAlarmHigh"]
+            self.assertEqual(alarm["Properties"]["ComparisonOperator"], "GreaterThanOrEqualToThreshold")
+        self.application["environment"]["scaling"]["enabled"] = False
+        with self.make() as archive:
+            self.assertNotIn(".ebextensions/02-cpu-alarm.config", archive.namelist())
+
     def test_war_uses_tomcat_root_and_preserves_install_hooks(self):
         self.application["native"]["format"] = "war"
         install = self.root / "install.sh"

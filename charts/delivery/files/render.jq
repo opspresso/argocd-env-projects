@@ -12,6 +12,7 @@
 ($application.runtime) as $r
 | ($application.environment) as $e
 | ($e.maxReplicas // $e.replicas) as $max
+| ($e.scaling // {enabled: ($max > $e.replicas), cpuPercent: 60}) as $scaling
 | ($application.config // {}) as $config
 | { path: $r.health, port: "http" } as $probe
 | ($e.architecture // null) as $arch
@@ -34,9 +35,9 @@
               data: { ".dockerconfigjson": ("{\"auths\":{" + ($image | split("/")[0] | tojson) + ":{\"auth\":\"{{ printf \"runway-reader:%s\" .password | b64enc }}\"}}}") } } },
             data: [{ secretKey: "password", remoteRef: { key: "/k8s/common/nexus/runway-reader-password" } }] } }] },
         replicaCount: $e.replicas,
-        autoscaling: (if $max > $e.replicas then
+        autoscaling: (if $scaling.enabled then
           { enabled: true, minReplicas: $e.replicas, maxReplicas: $max,
-            metrics: [{ type: "Resource", resource: { name: "cpu", target: { type: "Utilization", averageUtilization: 70 } } }] }
+            metrics: [{ type: "Resource", resource: { name: "cpu", target: { type: "Utilization", averageUtilization: $scaling.cpuPercent } } }] }
           else { enabled: false } end),
         pdb: { enabled: ($e.replicas > 1) },
         service: { enabled: true, targetPort: $r.port },

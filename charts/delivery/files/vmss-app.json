@@ -14,7 +14,10 @@
     "subnetId": {"type": "string"},
     "vmSize": {"type": "string"},
     "architecture": {"type": "string", "allowedValues": ["amd64", "arm64"]},
+    "capacity": {"type": "int", "minValue": 1, "maxValue": 10},
     "replicas": {"type": "int", "minValue": 1, "maxValue": 10},
+    "autoscale": {"type": "bool"},
+    "cpuPercent": {"type": "int", "minValue": 1, "maxValue": 100},
     "maxReplicas": {"type": "int", "minValue": 1, "maxValue": 10},
     "rollout": {"type": "string", "allowedValues": ["immutable", "all-at-once"]},
     "healthPath": {"type": "string"},
@@ -112,7 +115,7 @@
       "location": "[parameters('location')]",
       "tags": "[union(variables('tags'), createObject('opspresso-delivery-deployment', parameters('deployment')))]",
       "dependsOn": ["[variables('lbId')]"],
-      "sku": {"name": "[parameters('vmSize')]", "tier": "Standard", "capacity": "[parameters('replicas')]"},
+      "sku": {"name": "[parameters('vmSize')]", "tier": "Standard", "capacity": "[parameters('capacity')]"},
       "identity": {
         "type": "UserAssigned",
         "userAssignedIdentities": {"[parameters('identityId')]": {}}
@@ -177,7 +180,7 @@
       }
     },
     {
-      "condition": "[greater(parameters('maxReplicas'), parameters('replicas'))]",
+      "condition": "[parameters('autoscale')]",
       "type": "Microsoft.Insights/autoscalesettings",
       "apiVersion": "2022-10-01",
       "name": "[parameters('name')]",
@@ -195,14 +198,14 @@
               {
                 "metricTrigger": {
                   "metricName": "Percentage CPU", "metricResourceUri": "[resourceId('Microsoft.Compute/virtualMachineScaleSets', parameters('name'))]",
-                  "timeGrain": "PT1M", "statistic": "Average", "timeWindow": "PT10M", "timeAggregation": "Average", "operator": "GreaterThan", "threshold": 70
+                  "timeGrain": "PT1M", "statistic": "Average", "timeWindow": "PT10M", "timeAggregation": "Average", "operator": "GreaterThanOrEqual", "threshold": "[parameters('cpuPercent')]"
                 },
                 "scaleAction": {"direction": "Increase", "type": "ChangeCount", "value": "1", "cooldown": "PT10M"}
               },
               {
                 "metricTrigger": {
                   "metricName": "Percentage CPU", "metricResourceUri": "[resourceId('Microsoft.Compute/virtualMachineScaleSets', parameters('name'))]",
-                  "timeGrain": "PT1M", "statistic": "Average", "timeWindow": "PT10M", "timeAggregation": "Average", "operator": "LessThan", "threshold": 30
+                  "timeGrain": "PT1M", "statistic": "Average", "timeWindow": "PT10M", "timeAggregation": "Average", "operator": "LessThan", "threshold": "[div(parameters('cpuPercent'), 2)]"
                 },
                 "scaleAction": {"direction": "Decrease", "type": "ChangeCount", "value": "1", "cooldown": "PT10M"}
               }

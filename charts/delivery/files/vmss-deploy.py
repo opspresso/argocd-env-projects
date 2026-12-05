@@ -128,6 +128,12 @@ def plan_of(environ, deploy=True):
     most = settings.get("maxReplicas", replicas)
     if not all(isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 10 for n in (replicas, most)) or replicas > most:
         raise Refused("replicas and maxReplicas must be 1-10 with replicas <= maxReplicas")
+    scaling = settings.get("scaling", {"enabled": most > replicas, "cpuPercent": 60})
+    if not isinstance(scaling, dict) or not isinstance(scaling.get("enabled"), bool):
+        raise Refused("scaling.enabled must be a boolean")
+    cpu = scaling.get("cpuPercent")
+    if type(cpu) is not int or not 1 <= cpu <= 100:
+        raise Refused("scaling.cpuPercent must be an integer from 1 to 100")
     rollout = settings.get("rollout") or "immutable"
     if rollout not in ("immutable", "all-at-once"):
         raise Refused("application field environment.rollout must be immutable or all-at-once")
@@ -138,6 +144,7 @@ def plan_of(environ, deploy=True):
     plan.update({
         "tenant": text("tenantId", UUID.pattern), "java": java, "port": port, "health": health, "size": size,
         "architecture": architecture, "replicas": replicas, "maxReplicas": most, "rollout": rollout,
+        "autoscale": scaling["enabled"], "cpuPercent": cpu,
         "artifact": {"sha256": artifact["sha256"], "size": artifact["size"]},
         "runway": {"command": command, "env": plain, "secrets": {name_: secret_name(plan["scope"], project, environment, name_) for name_ in secrets}},
     })
@@ -397,10 +404,12 @@ def boot_script(plan, identity_client, front_door_id, config_sha, install):
     return data
 
 
-def template_parameters(plan, identity_id, custom_data):
+def template_parameters(plan, identity_id, custom_data, capacity=None):
     values = {"name": plan["name"], "location": plan["location"], "project": plan["project"], "environment": plan["environment"],
               "deployment": plan["deployment"], "identityId": identity_id, "subnetId": plan["subnet"], "vmSize": plan["size"],
               "architecture": plan["architecture"], "replicas": plan["replicas"], "maxReplicas": plan["maxReplicas"],
+              "capacity": plan["replicas"] if capacity is None else capacity,
+              "autoscale": plan["autoscale"], "cpuPercent": plan["cpuPercent"],
               "rollout": plan["rollout"], "healthPath": plan["health"], "customData": custom_data}
     return {key: {"value": value} for key, value in values.items()}
 
@@ -539,17 +548,21 @@ def deploy(plan, artifact_file, install, azure, clock=Clock, template=HERE / "vm
 
     custom_data = boot_script(plan, client, front_door_id, hashlib.sha256(config).hexdigest(), install)
     parameters = workdir / "parameters.json"
-    parameters.write_text(json.dumps(template_parameters(plan, names["identity"], custom_data)))
+    existing = arm_get(azure, names["vmss"])
+    capacity = plan["replicas"]
+    if existing and plan["autoscale"]:
+        capacity = max(capacity, min(existing["sku"]["capacity"], plan["maxReplicas"]))
+    if not plan["autoscale"]:
+        delete(azure, names["autoscale"], clock)
+    parameters.write_text(json.dumps(template_parameters(plan, names["identity"], custom_data, capacity)))
     before = None
-    if arm_get(azure, names["vmss"]) is not None:
+    if existing is not None:
         before = ((latest_upgrade(azure, plan) or {}).get("runningStatus") or {}).get("startTime")
     print(f"Deploying {plan['name']} ({plan['size']} x{plan['replicas']}-{plan['maxReplicas']}, {plan['rollout']})", flush=True)
     result = azure.az("deployment", "group", "create", "--resource-group", plan["group"], "--name", plan["name"],
                       "--template-file", str(template), "--parameters", f"@{parameters}")
     parameters.unlink()
     ip = result["properties"]["outputs"]["publicIp"]["value"]
-    if plan["maxReplicas"] == plan["replicas"]:
-        delete(azure, names["autoscale"], clock)
 
     if plan["rollout"] == "all-at-once":
         # Custom data reaches only new instances: replace every instance of an older model at once.
@@ -557,7 +570,7 @@ def deploy(plan, artifact_file, install, azure, clock=Clock, template=HERE / "vm
         if old:
             print(f"Replacing {len(old)} instance(s) at once", flush=True)
             azure.az("vmss", "delete-instances", "--resource-group", plan["group"], "--name", plan["name"], "--instance-ids", *old)
-            azure.az("vmss", "scale", "--resource-group", plan["group"], "--name", plan["name"], "--new-capacity", str(plan["replicas"]))
+            azure.az("vmss", "scale", "--resource-group", plan["group"], "--name", plan["name"], "--new-capacity", str(capacity))
 
     domain, *rest = front_door(plan, ip)
     current = ensure(azure, *domain, clock)

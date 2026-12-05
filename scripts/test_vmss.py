@@ -88,7 +88,7 @@ class FakeAzure:
         self.deployed = None
         self.container = existing
         if existing:
-            self.resources[self.vmss_id()] = {"tags": {}, "properties": {}}
+            self.resources[self.vmss_id()] = {"sku": {"capacity": 1}, "tags": {}, "properties": {}}
             self.instances = [{"id": "0", "latest": True, "health": "healthy"}]
 
     def vmss_id(self):
@@ -165,10 +165,10 @@ class FakeAzure:
         if args[:3] == ("deployment", "group", "create"):
             parameters = json.loads(Path(args[args.index("--parameters") + 1][1:]).read_text())
             self.deployed = parameters
-            self.resources[self.vmss_id()] = {"tags": {"opspresso-delivery-deployment": parameters["deployment"]["value"]}, "properties": {}}
+            self.resources[self.vmss_id()] = {"sku": {"capacity": parameters["capacity"]["value"]}, "tags": {"opspresso-delivery-deployment": parameters["deployment"]["value"]}, "properties": {}}
             for kind in ("loadBalancers", "publicIPAddresses"):
                 self.resources[f"{APPS}/providers/Microsoft.Network/{kind}/runway-todo-dmz".lower()] = {"properties": {}}
-            if parameters["maxReplicas"]["value"] > parameters["replicas"]["value"]:
+            if parameters["autoscale"]["value"]:
                 self.resources[f"{APPS}/providers/Microsoft.Insights/autoscalesettings/runway-todo-dmz".lower()] = {"properties": {}}
             if self.upgrade_on_model is not None:
                 self.instances = [dict(vm, latest=False) for vm in self.instances]
@@ -384,7 +384,19 @@ class Deploy(Fixture):
         self.assertEqual(commands, [("vmss", "delete-instances"), ("vmss", "scale")])
         self.assertEqual(azure.deployed["rollout"]["value"], "all-at-once")
 
-    def test_autoscale_only_with_room_to_scale(self):
+    def test_redeploy_preserves_scaled_capacity_and_switch_to_fixed(self):
+        azure = FakeAzure(existing=True)
+        azure.resources[azure.vmss_id()]["sku"]["capacity"] = 4
+        application = copy.deepcopy(APPLICATION)
+        application["environment"].update({"maxReplicas": 5, "scaling": {"enabled": True, "cpuPercent": 42}})
+        self.deploy(azure, environ(application=application))
+        self.assertEqual(azure.deployed["capacity"]["value"], 4)
+        self.assertEqual(azure.deployed["cpuPercent"]["value"], 42)
+        self.deploy(azure)
+        self.assertEqual(azure.deployed["capacity"]["value"], 1)
+        self.assertFalse(azure.deployed["autoscale"]["value"])
+
+    def test_legacy_range_controls_autoscaling(self):
         azure = FakeAzure()
         application = copy.deepcopy(APPLICATION)
         application["environment"]["maxReplicas"] = 3
