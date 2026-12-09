@@ -156,8 +156,7 @@ Agent Runway 콘솔에서 환경을 추가하면 됩니다. 이 저장소와 arg
 - Agent Runway는 기존 Project slug가 `-<새 환경>`으로 끝나면 환경 추가를 거절합니다(`host_conflict`). 그 Project의 주소가 다른 Project의 새 환경 주소와 겹치기 때문입니다.
 - 새 환경에 처음 배포하거나 리소스를 만들면 Agent Runway가 `projects/<slug>/<env>` 디렉터리를 쓰고, ApplicationSet이 그 Application을 만듭니다.
 - 환경의 Application은 그 디렉터리가 없어질 때 지워집니다. 서비스와 리소스를 모두 삭제하면 `env-cleanup`이 디렉터리를 지웁니다.
-- 성공·실패한 Workflow는 1일 동안 남습니다. `app-build-v2`·`app-deploy`는 성공·실패와 관계없이 단계 Pod와 로그도 같은 기간 남아
-  Agent Runway의 `deployment_logs`로 읽을 수 있습니다. `resource-sync`는 실패한 Workflow의 Pod만 남깁니다.
+- 성공·실패한 Workflow는 1일 동안 남습니다. Agent Runway의 `deployment_logs`는 Loki 보존 기간 안의 스텝 출력을 읽습니다. `resource-sync`는 실패한 Workflow의 Pod만 남깁니다.
 
 ### 앱 준비 상태와 생존 확인
 
