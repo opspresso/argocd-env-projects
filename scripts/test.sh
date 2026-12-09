@@ -169,7 +169,7 @@ for name in app-build-v2 app-deploy app-remove app-deploy-eb app-remove-eb app-d
   expect "delivery renders WorkflowTemplate $name" "^  name: ${name}$" "$delivery"
 done
 runway_rules=$(yq 'select(.kind == "Role" and .metadata.name == "agent-runway") | .rules[] | (.resources | join(",")) + " " + (.verbs | join(","))' <<<"$delivery" | paste -sd '|' -)
-if [ "$runway_rules" = "workflows create,get,list|pods get,list|pods/log get" ]; then pass "Agent Runway may only submit Workflows and read their Pods and logs"; else fail "Agent Runway may only submit Workflows and read their Pods and logs ($runway_rules)"; fi
+if [ "$runway_rules" = "workflows create,get,list" ]; then pass "Agent Runway may only submit and read Workflows"; else fail "Agent Runway may only submit and read Workflows ($runway_rules)"; fi
 expect "Agent Runway may submit Workflows" 'name: agent-runway' "$delivery"
 for binding in RoleBinding/agent-runway ClusterRoleBinding/agent-runway-resources ClusterRoleBinding/agent-runway-services; do
   kind=${binding%%/*}; name=${binding#*/}
@@ -183,7 +183,7 @@ done
 resource_verbs=$(yq 'select(.kind == "ClusterRole" and .metadata.name == "agent-runway-resources") | .rules[] | (.apiGroups | join(",")) + " " + (.verbs | join(","))' <<<"$delivery" | paste -sd '|' -)
 if [ "$resource_verbs" = "kro.run get,list,watch|apps get" ]; then pass "Agent Runway may only read kro instances and StatefulSets"; else fail "Agent Runway may only read kro instances and StatefulSets ($resource_verbs)"; fi
 service_rules=$(yq 'select(.kind == "ClusterRole" and .metadata.name == "agent-runway-services") | .rules[] | (.apiGroups | join(",")) + "/" + (.resources | join(",")) + " " + (.verbs | join(","))' <<<"$delivery" | paste -sd '|' -)
-if [ "$service_rules" = "/pods list|/pods/log get" ]; then pass "Agent Runway may only list app Pods and read their logs"; else fail "Agent Runway may only list app Pods and read their logs ($service_rules)"; fi
+if [ "$service_rules" = "/pods list" ]; then pass "Agent Runway may only list app Pods"; else fail "Agent Runway may only list app Pods ($service_rules)"; fi
 cron=$(yq 'select(.kind == "CronWorkflow")' <<<"$delivery")
 expect "the cleanup sweep runs every 15 minutes" '^ *- "?\*/15 \* \* \* \*"?$' "$cron"
 expect "the cleanup sweep runs from its WorkflowTemplate (reference mode)" 'workflowTemplateRef:' "$cron"
