@@ -1,4 +1,4 @@
-# Verify one commit of opspresso/agent-plugins with the checks of its .github/workflows/validate.yml.
+# Verify one commit of opspresso/agent-plugins with steps 1-3 of its scripts/check.sh (README "Validation").
 # The Sensor agent-plugins submits it for a pull request head and for a push to main. The steps run repository code:
 # they get no AWS identity, no Kubernetes token and no credential. Only the checkout init containers mount the
 # read-only deploy key, and they fetch the fixed repository, not the one the payload names.

@@ -10,7 +10,7 @@
    - `pull_request`의 `opened`·`synchronize`·`reopened`: PR head commit을 검사합니다.
    - `refs/heads/main`으로의 `push`(브랜치 삭제 제외): main의 새 head를 검사합니다.
 4. Sensor는 `<저장소>-verify` WorkflowTemplate을 참조하는 Workflow를 만듭니다. 전달하는 값은 `repo`·`sha`·`ref`·`event`·`pr`뿐입니다.
-5. Workflow는 deploy key로 그 commit을 가져와 검사합니다. `agent-plugins-verify`는 저장소의 `.github/workflows/validate.yml`과 같은 세 검사를 실행합니다.
+5. Workflow는 deploy key로 그 commit을 가져와 검사합니다. `agent-plugins-verify`는 저장소 `scripts/check.sh`의 1~3단계와 같은 세 검사를 실행합니다.
    - `python3 -m unittest discover -s scripts -p 'test_*.py'`
    - `python3 scripts/validate.py`
    - `node --test scripts/test_html_*.mjs`
@@ -20,6 +20,8 @@ webhook payload는 참고 값입니다. checkout은 template에 고정한 저장
 검사 Pod는 DNS, Kubernetes API server(Argo executor의 결과 보고), 공인 주소의 SSH(22)에만 나갈 수 있습니다.
 
 ## 결과 확인
+
+저장소 쪽 안내(merge 기준, Workflow 찾기, 로그 위치)는 agent-plugins README의 [Validation](https://github.com/opspresso/agent-plugins#validation)에 있습니다. 이 절과 내용을 맞춥니다.
 
 Workflow는 성공하면 7일, 실패하면 14일 남습니다. 로그는 Loki에서도 볼 수 있습니다. merge 전에 PR head commit의 Workflow가 `Succeeded`인지 확인합니다.
 
