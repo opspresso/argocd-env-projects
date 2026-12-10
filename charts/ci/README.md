@@ -9,17 +9,26 @@
 3. 저장소 이름의 Sensor가 이벤트를 고릅니다.
    - `pull_request`의 `opened`·`synchronize`·`reopened`: PR head commit을 검사합니다.
    - `refs/heads/main`으로의 `push`(브랜치 삭제 제외): main의 새 head를 검사합니다.
-4. Sensor는 `<저장소>-verify` WorkflowTemplate을 참조하는 Workflow를 만듭니다. 전달하는 값은 `repo`·`sha`·`ref`·`event`·`pr`뿐입니다.
-5. Workflow는 deploy key로 그 commit을 가져와 검사합니다. `agent-plugins-verify`는 저장소의 `.github/workflows/validate.yml`과 같은 세 검사를 실행합니다.
-   - `python3 -m unittest discover -s scripts -p 'test_*.py'`
-   - `python3 scripts/validate.py`
-   - `node --test scripts/test_html_*.mjs`
+4. Sensor는 `<저장소>-verify` WorkflowTemplate을 참조하는 Workflow를 만듭니다. 전달하는 값은 `repo`·`sha`·`ref`·`event`·`pr`·`base`뿐입니다.
+   `base`는 비교 기준 commit입니다. PR은 `pull_request.base.sha`(base 브랜치의 끝), main push는 `before`(이전 main head)입니다.
+5. Workflow는 deploy key로 그 commit을 가져와 검사합니다. `agent-plugins-verify`는 저장소 `scripts/check.sh`의 다섯 단계를 세 step으로 실행합니다.
+   - `python`: `python3 -m unittest discover -s scripts -p 'test_*.py'`, `python3 scripts/validate.py`
+   - `node`: `node --test scripts/test_html_*.mjs`
+   - `changes`: `base`와 `sha`의 merge base 이후 변경에 대한 `git diff --check`, plugin version 경고
 
-webhook payload는 참고 값입니다. checkout은 template에 고정한 저장소만 가져오고, `sha`가 40자리 commit SHA가 아니면 실패합니다.
+`changes` step의 checkout은 `base`와 `sha`를 각각 64 commit 깊이로 가져오고, merge base가 없으면 448 commit을 더 가져옵니다.
+그래도 없으면(각각 512 commit 안에 공통 조상이 없으면) 실패합니다. plugin version 경고는 `check.sh`처럼 출력만 하고 실패하지 않습니다.
+main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할 commit이 없으므로 이 두 검사를 건너뛰었다고 출력합니다.
+`changes` step의 script는 agent-plugins `scripts/check.sh` 4·5단계를 따릅니다. `check.sh`의 이 단계가 바뀌면 template도 함께 바꿉니다.
+
+webhook payload는 참고 값입니다. checkout은 template에 고정한 저장소만 가져오고, `sha`나 `base`가 40자리 commit SHA가 아니면 실패합니다.
+Sensor도 두 값이 40자리 hex인 이벤트만 받습니다.
 검사 단계는 저장소 코드를 실행하므로 AWS 권한, Kubernetes token, credential을 받지 않습니다. deploy key는 `checkout` init container만 mount합니다.
 검사 Pod는 DNS, Kubernetes API server(Argo executor의 결과 보고), 공인 주소의 SSH(22)에만 나갈 수 있습니다.
 
 ## 결과 확인
+
+저장소 쪽 안내(merge 기준, Workflow 찾기, 로그 위치)는 agent-plugins README의 [Validation](https://github.com/opspresso/agent-plugins#validation)에 있습니다. 이 절과 내용을 맞춥니다.
 
 Workflow는 성공하면 7일, 실패하면 14일 남습니다. 로그는 Loki에서도 볼 수 있습니다. merge 전에 PR head commit의 Workflow가 `Succeeded`인지 확인합니다.
 

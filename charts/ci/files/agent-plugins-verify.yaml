@@ -1,4 +1,4 @@
-# Verify one commit of opspresso/agent-plugins with the checks of its .github/workflows/validate.yml.
+# Verify one commit of opspresso/agent-plugins with the five steps of its scripts/check.sh (README "Validation").
 # The Sensor agent-plugins submits it for a pull request head and for a push to main. The steps run repository code:
 # they get no AWS identity, no Kubernetes token and no credential. Only the checkout init containers mount the
 # read-only deploy key, and they fetch the fixed repository, not the one the payload names.
@@ -53,6 +53,10 @@ spec:
       # The pull request number; empty for a push.
       - name: pr
         value: ""
+      # The commit to compare with: the tip of the pull request's base branch, or the previous head of main (all zeros
+      # when the push created main). The changes step compares the sha with the merge base of the two.
+      - name: base
+        value: ""
   volumes:
     - name: checkout-key
       secret:
@@ -69,10 +73,19 @@ spec:
             template: python
           - name: node
             template: node
+          - name: changes
+            template: changes
+            arguments:
+              parameters:
+                - {name: base, value: "{{workflow.parameters.base}}"}
 
     # unittest discover and validate.py. validate.py lists the files with git, so the image has git.
     - name: python
       activeDeadlineSeconds: 900
+      # The checkout fetches history only when base is set; this step needs the commit alone.
+      inputs:
+        parameters:
+          - {name: base, value: ""}
       # A step whose Pod a Spot reclaim stops (the Pod is deleted, or its container ends on SIGTERM, exit code 143) runs
       # again on another node. A failed check (any other exit code) is not retried.
       retryStrategy: &reclaimed
@@ -87,10 +100,16 @@ spec:
           command: [sh, -euc]
           args:
             - |
-              # The payload is a hint. The repository is fixed here, and the commit must be a full SHA that it serves.
+              # The payload is a hint. The repository is fixed here, and each commit must be a full SHA that it serves.
               if [ "$REPO" != "$REPOSITORY" ]; then echo "repo '$REPO' is not $REPOSITORY"; exit 1; fi
-              case "$SHA" in *[!0-9a-f]*) echo "sha is not a commit SHA"; exit 1 ;; esac
-              if [ "${#SHA}" -ne 40 ]; then echo "sha is not a full commit SHA"; exit 1; fi
+              full_sha() {
+                case "$2" in *[!0-9a-f]*) echo "$1 is not a commit SHA"; exit 1 ;; esac
+                if [ "${#2}" -ne 40 ]; then echo "$1 is not a full commit SHA"; exit 1; fi
+              }
+              full_sha sha "$SHA"
+              # BASE is set only for the changes step. All zeros means the push created main: nothing to compare with.
+              if [ "$BASE" = 0000000000000000000000000000000000000000 ]; then BASE=""; fi
+              if [ -n "$BASE" ]; then full_sha base "$BASE"; fi
               # ssh refuses a group-readable key (the Secret volume is group-readable for fsGroup) and a key without
               # its final newline, which a Secrets Manager value often loses.
               (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
@@ -98,8 +117,21 @@ spec:
               export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
               git init -q /work/src
               git -C /work/src remote add origin "git@github.com:${REPOSITORY}.git"
-              git -C /work/src fetch -q --depth 1 origin "$SHA"
-              git -C /work/src checkout -q --detach FETCH_HEAD
+              if [ -z "$BASE" ]; then
+                git -C /work/src fetch -q --depth 1 origin "$SHA"
+              else
+                # check.sh compares with the merge base of the base branch and the commit. Fetch both with bounded
+                # history, deepen once, and fail when the merge base is further away. /work/base names the merge base.
+                git -C /work/src fetch -q --depth 64 origin "$BASE" "$SHA"
+                if ! git -C /work/src merge-base "$BASE" "$SHA" > /work/base; then
+                  git -C /work/src fetch -q --deepen 448 origin "$BASE" "$SHA"
+                  if ! git -C /work/src merge-base "$BASE" "$SHA" > /work/base; then
+                    echo "no merge base of base $BASE and sha $SHA within 512 commits of each"; exit 1
+                  fi
+                fi
+                echo "Merge base of $BASE and $SHA: $(cat /work/base)"
+              fi
+              git -C /work/src checkout -q --detach "$SHA"
               rm -f "$HOME/key"
               echo "Checked out $REPOSITORY at $(git -C /work/src rev-parse HEAD) (${EVENT} ${REF})"
           env:
@@ -108,6 +140,7 @@ spec:
             - {name: SHA, value: "{{workflow.parameters.sha}}"}
             - {name: REF, value: "{{workflow.parameters.ref}}"}
             - {name: EVENT, value: "{{workflow.parameters.event}}"}
+            - {name: BASE, value: "{{inputs.parameters.base}}"}
             # alpine/git has a passwd entry for nobody (65534), which ssh needs.
             - {name: HOME, value: /tmp}
           securityContext: &unprivileged
@@ -146,6 +179,9 @@ spec:
     - name: node
       activeDeadlineSeconds: 900
       retryStrategy: *reclaimed
+      inputs:
+        parameters:
+          - {name: base, value: ""}
       initContainers:
         - *checkout
       volumes:
@@ -161,6 +197,57 @@ spec:
             node --test scripts/test_html_*.mjs
         env:
           - {name: HOME, value: /tmp}
+        securityContext: *unprivileged
+        resources: *step
+        volumeMounts:
+          - {name: work, mountPath: /work}
+
+    # Steps 4 and 5 of check.sh: whitespace errors and plugin version warnings since the merge base. The script follows
+    # check.sh; change both together. A version warning does not fail the step, as in check.sh.
+    - name: changes
+      activeDeadlineSeconds: 900
+      retryStrategy: *reclaimed
+      inputs:
+        parameters:
+          - name: base
+      initContainers:
+        - *checkout
+      volumes:
+        - name: work
+          emptyDir: {}
+      container:
+        image: python:3.13.18-trixie
+        command: [sh, -euc]
+        args:
+          - |
+            cd /work/src
+            if [ ! -s /work/base ]; then
+              if [ "$EVENT" = pull_request ]; then echo "the pull request event has no base commit"; exit 1; fi
+              echo "==> No previous head of main (the push created main): whitespace and plugin version checks skipped"
+              exit 0
+            fi
+            base=$(cat /work/base)
+            echo "==> Whitespace errors since $base"
+            git diff --check "$base" HEAD
+            echo "==> Plugin versions since $base"
+            version() {
+              python3 -c 'import json, sys; print(json.load(sys.stdin).get("version", ""))'
+            }
+            for manifest in plugins/*/plugin.json; do
+              plugin=${manifest%/plugin.json}
+              # A plugin that is new on this branch has no earlier version to compare.
+              git cat-file -e "$base:$manifest" 2>/dev/null || continue
+              git diff --quiet "$base" HEAD -- "$plugin" && continue
+              old=$(git show "$base:$manifest" | version)
+              new=$(version < "$manifest")
+              if [ "$old" = "$new" ]; then
+                echo "warning: $plugin changed since $base but its version is still ${new:-unset}; see README \"Plugin versions\""
+              fi
+            done
+            echo "Changes checks passed."
+        env:
+          - {name: HOME, value: /tmp}
+          - {name: EVENT, value: "{{workflow.parameters.event}}"}
         securityContext: *unprivileged
         resources: *step
         volumeMounts:

@@ -51,10 +51,17 @@ for sensor in sensors:
         check(f"{name}/{trigger['template']['name']}: the Workflow sets only workflowTemplateRef and arguments",
               sorted(workflow["spec"]) == ["arguments", "workflowTemplateRef"])
         parameters = [p["name"] for p in workflow["spec"]["arguments"]["parameters"]]
-        check(f"{name}/{trigger['template']['name']}: passes repo, sha, ref, event and pr only",
-              parameters == ["repo", "sha", "ref", "event", "pr"])
+        check(f"{name}/{trigger['template']['name']}: passes repo, sha, ref, event, pr and base only",
+              parameters == ["repo", "sha", "ref", "event", "pr", "base"])
         check(f"{name}/{trigger['template']['name']}: payload values go to argument values only",
               all(re.fullmatch(r"spec\.arguments\.parameters\.\d+\.value", p["dest"]) for p in k8s["parameters"]))
+        # sha and base are commits: their payload fields must pass a full-SHA filter of the trigger's own dependency.
+        dependency = next(d for d in sensor["spec"]["dependencies"] if d["name"] == trigger["template"]["conditions"])
+        full_sha = {f["path"] for f in dependency["filters"]["data"] if f["type"] == "string" and f["value"] == ["^[0-9a-f]{40}$"]}
+        commits = [p["src"]["dataKey"] for p in k8s["parameters"]
+                   if parameters[int(p["dest"].split(".")[3])] in ("sha", "base")]
+        check(f"{name}/{trigger['template']['name']}: sha and base come from fields filtered as full commit SHAs",
+              len(commits) == 2 and all(c in full_sha for c in commits))
 
 # Identities.
 sensor_rules = [(r["apiGroups"], r["resources"], r["verbs"]) for r in one("Role", "ci-sensor")["rules"]]
