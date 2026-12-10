@@ -1,0 +1,90 @@
+{{- if not .Values.hooks.host }}{{ fail "hooks.host is required" }}{{ end }}
+# One GitHub webhook endpoint for every repository in .Values.repositories. The EventSource drops a delivery whose
+# X-Hub-Signature-256 does not match the webhook secret, and publishes the rest to the bus. It calls no Kubernetes API
+# and manages no webhook: the webhook of each repository is created by hand (README.md).
+apiVersion: argoproj.io/v1alpha1
+kind: EventSource
+metadata:
+  name: github
+spec:
+  eventBusName: default
+  template:
+    serviceAccountName: ci-events
+    metadata:
+      labels:
+        ci.opspresso.com/role: eventsource
+    securityContext:
+      runAsUser: 9731
+      runAsGroup: 9731
+      runAsNonRoot: true
+      seccompProfile: {type: RuntimeDefault}
+    container:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 128Mi}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+  service:
+    ports:
+      - port: 12000
+        targetPort: 12000
+  github:
+    # The event name that the Sensors depend on.
+    repos:
+      repositories:
+        {{- range .Values.repositories }}
+        - owner: {{ .owner | quote }}
+          names: [{{ .name | quote }}]
+        {{- end }}
+      # The events and the public URL that each repository webhook uses (README.md). The EventSource only reads them:
+      # with no API token it creates no webhook.
+      events: [pull_request, push]
+      webhook:
+        url: {{ printf "https://%s" .Values.hooks.host | quote }}
+        endpoint: {{ .Values.hooks.path | quote }}
+        port: "12000"
+        method: POST
+      webhookSecret:
+        name: ci-github-webhook
+        key: secret
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: ci-github-webhook
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: secrets-manager
+  target:
+    name: ci-github-webhook
+  data:
+    - secretKey: secret
+      remoteRef:
+        key: {{ required "github.webhookSecretKey is required" .Values.github.webhookSecretKey | quote }}
+---
+# The webhook path only, POST only. No oauth2-proxy AuthorizationPolicy covers this host (GitHub cannot sign in);
+# the signature check of the EventSource is the authentication.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ci-hooks
+spec:
+  parentRefs:
+    - name: {{ .Values.hooks.gateway.name }}
+      namespace: {{ .Values.hooks.gateway.namespace }}
+  hostnames:
+    - {{ .Values.hooks.host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: {{ .Values.hooks.path | quote }}
+          method: POST
+      backendRefs:
+        # The Service that the Argo Events controller creates for EventSource github.
+        - name: github-eventsource-svc
+          port: 12000

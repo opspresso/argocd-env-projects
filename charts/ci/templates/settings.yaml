@@ -1,0 +1,29 @@
+# GitHub's published SSH host keys (https://api.github.com/meta), so the checkout verifies the server.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-known-hosts
+data:
+  known_hosts: |
+    {{- range .Values.github.knownHosts }}
+    {{ . }}
+    {{- end }}
+{{- range .Values.repositories }}
+---
+# The private key of the read-only deploy key of {{ .owner }}/{{ .name }} (checkout init containers only).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: ci-checkout-{{ .name }}
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: secrets-manager
+  target:
+    name: ci-checkout-{{ .name }}
+  data:
+    - secretKey: key
+      remoteRef:
+        key: {{ required "repositories[].checkoutKeyKey is required" .checkoutKeyKey | quote }}
+{{- end }}

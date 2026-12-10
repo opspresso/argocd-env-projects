@@ -1,0 +1,5 @@
+{{- /* Static: Argo's own {{ }} parameters must not pass through Helm. */}}
+{{- range .Values.repositories }}
+---
+{{ $.Files.Get (printf "files/%s-verify.yaml" .name) }}
+{{- end }}

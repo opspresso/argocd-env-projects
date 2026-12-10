@@ -1,0 +1,58 @@
+# Ingress to every Pod of the namespace: from the namespace itself (EventSource and Sensors to the bus, the bus
+# replicas to each other) and from the ingress gateway to the EventSource webhook port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-ingress
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.hooks.gateway.namespace }}
+      ports:
+        - {protocol: TCP, port: 12000}
+---
+# verify Pods run repository code. They reach DNS, the Kubernetes API server (the Argo executor reports step results
+# there; the step code holds no token) and SSH on public addresses (the checkout fetches from github.com). They reach
+# no other port, cluster service, VPC address or metadata endpoint.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-verify
+spec:
+  podSelector:
+    matchLabels:
+      ci.opspresso.com/role: verify
+  policyTypes: [Ingress, Egress]
+  egress:
+    # Cluster DNS: CoreDNS Pods, or the DNS Service IP that EKS Auto Mode serves on each node.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        {{- range .Values.dns.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        {{- if not .Values.apiServer.cidrs }}{{ fail "apiServer.cidrs is required" }}{{ end }}
+        {{- range .Values.apiServer.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - {protocol: TCP, port: 22}

@@ -1,0 +1,167 @@
+# Verify one commit of opspresso/agent-plugins with the checks of its .github/workflows/validate.yml.
+# The Sensor agent-plugins submits it for a pull request head and for a push to main. The steps run repository code:
+# they get no AWS identity, no Kubernetes token and no credential. Only the checkout init containers mount the
+# read-only deploy key, and they fetch the fixed repository, not the one the payload names.
+# Parameters reach the steps as env only, never as part of a script.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: agent-plugins-verify
+spec:
+  entrypoint: verify
+  serviceAccountName: ci-verify
+  # Only the Argo executor (wait container) gets the ServiceAccount token; the step code does not.
+  automountServiceAccountToken: false
+  executor:
+    serviceAccountName: ci-verify
+  activeDeadlineSeconds: 1800
+  # Overrides the controller's workflowDefaults (1 hour, 1 day): a verify Workflow is the merge evidence of its commit.
+  ttlStrategy:
+    secondsAfterSuccess: 604800
+    secondsAfterFailure: 1209600
+  # The merge gate selects Workflows by these labels. The controller sets them from this template over any label of
+  # the same name in the Workflow's metadata, so the sha label names the commit this run checked out. A creator can
+  # still override workflowMetadata (Strict allows it), so the gate also relies on RBAC: in agent-ci only ci-sensor
+  # creates Workflows, and it sets only workflowTemplateRef and arguments.
+  workflowMetadata:
+    labels:
+      ci.opspresso.com/repo: agent-plugins
+      ci.opspresso.com/pipeline: verify
+    labelsFrom:
+      ci.opspresso.com/sha:
+        expression: workflow.parameters.sha
+  podMetadata:
+    labels:
+      ci.opspresso.com/role: verify
+  securityContext:
+    runAsUser: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    fsGroup: 65534
+    seccompProfile: {type: RuntimeDefault}
+  arguments:
+    parameters:
+      # owner/name from the webhook payload. The checkout refuses any other repository.
+      - name: repo
+      # The commit to verify: the pull request head, or the new head of main.
+      - name: sha
+      - name: ref
+        value: ""
+      # pull_request or push.
+      - name: event
+        value: ""
+      # The pull request number; empty for a push.
+      - name: pr
+        value: ""
+  volumes:
+    - name: checkout-key
+      secret:
+        secretName: ci-checkout-agent-plugins
+        defaultMode: 0440
+    - name: known-hosts
+      configMap:
+        name: ci-known-hosts
+  templates:
+    - name: verify
+      dag:
+        tasks:
+          - name: python
+            template: python
+          - name: node
+            template: node
+
+    # unittest discover and validate.py. validate.py lists the files with git, so the image has git.
+    - name: python
+      activeDeadlineSeconds: 900
+      # A step whose Pod a Spot reclaim stops (the Pod is deleted, or its container ends on SIGTERM, exit code 143) runs
+      # again on another node. A failed check (any other exit code) is not retried.
+      retryStrategy: &reclaimed
+        limit: 2
+        retryPolicy: Always
+        expression: lastRetry.status == "Error" || lastRetry.exitCode == "143"
+        backoff: {duration: 10s}
+      initContainers:
+        - &checkout
+          name: checkout
+          image: alpine/git:v2.54.0
+          command: [sh, -euc]
+          args:
+            - |
+              # The payload is a hint. The repository is fixed here, and the commit must be a full SHA that it serves.
+              if [ "$REPO" != "$REPOSITORY" ]; then echo "repo '$REPO' is not $REPOSITORY"; exit 1; fi
+              case "$SHA" in *[!0-9a-f]*) echo "sha is not a commit SHA"; exit 1 ;; esac
+              if [ "${#SHA}" -ne 40 ]; then echo "sha is not a full commit SHA"; exit 1; fi
+              # ssh refuses a group-readable key (the Secret volume is group-readable for fsGroup) and a key without
+              # its final newline, which a Secrets Manager value often loses.
+              (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
+              if [ -n "$(tail -c 1 "$HOME/key")" ]; then echo >> "$HOME/key"; fi
+              export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
+              git init -q /work/src
+              git -C /work/src remote add origin "git@github.com:${REPOSITORY}.git"
+              git -C /work/src fetch -q --depth 1 origin "$SHA"
+              git -C /work/src checkout -q --detach FETCH_HEAD
+              rm -f "$HOME/key"
+              echo "Checked out $REPOSITORY at $(git -C /work/src rev-parse HEAD) (${EVENT} ${REF})"
+          env:
+            - {name: REPOSITORY, value: opspresso/agent-plugins}
+            - {name: REPO, value: "{{workflow.parameters.repo}}"}
+            - {name: SHA, value: "{{workflow.parameters.sha}}"}
+            - {name: REF, value: "{{workflow.parameters.ref}}"}
+            - {name: EVENT, value: "{{workflow.parameters.event}}"}
+            # alpine/git has a passwd entry for nobody (65534), which ssh needs.
+            - {name: HOME, value: /tmp}
+          securityContext: &unprivileged
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: checkout-key, mountPath: /var/run/ci/checkout-key, readOnly: true}
+            - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
+      volumes:
+        - name: work
+          emptyDir: {}
+      container:
+        image: python:3.13.18-trixie
+        command: [sh, -euc]
+        args:
+          - |
+            cd /work/src
+            python3 -m unittest discover -s scripts -p 'test_*.py'
+            python3 scripts/validate.py
+        env:
+          - {name: HOME, value: /tmp}
+          - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        securityContext: *unprivileged
+        resources: &step
+          requests: {cpu: 200m, memory: 256Mi}
+          limits: {memory: 1Gi}
+        volumeMounts:
+          - {name: work, mountPath: /work}
+
+    # The HTML template tests. The node image has no git; the checkout is the same.
+    - name: node
+      activeDeadlineSeconds: 900
+      retryStrategy: *reclaimed
+      initContainers:
+        - *checkout
+      volumes:
+        - name: work
+          emptyDir: {}
+      container:
+        # The Node of the repository's .node-version.
+        image: node:26.14.0-alpine
+        command: [sh, -euc]
+        args:
+          - |
+            cd /work/src
+            node --test scripts/test_html_*.mjs
+        env:
+          - {name: HOME, value: /tmp}
+        securityContext: *unprivileged
+        resources: *step
+        volumeMounts:
+          - {name: work, mountPath: /work}
