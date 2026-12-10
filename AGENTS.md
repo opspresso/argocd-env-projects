@@ -11,7 +11,7 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   the `remove` step of the `app-remove` workflow, and
   `projects/<slug>/<env>/resources.yaml` and `projects/<slug>/<env>/resources/<name>.yaml` only by the `write` step of the `resource-sync` workflow. Never edit, add or
   rename these files by hand; change the app's `application.yaml` or its resources in Agent Runway instead.
-- `charts/app` and `charts/delivery` change through reviewed pull requests.
+- `charts/app`, `charts/delivery` and `charts/ci` change through reviewed pull requests.
 - The Argo CD AppProjects, the `app-delivery` Application and the `projects` ApplicationSet live in `argocd-env-apps`
   (`charts/agent-runway`, `env/`). Change them there. No repository lists the environments: Agent Runway owns them,
   and every `projects/<slug>/<env>` directory it writes is one.
@@ -84,6 +84,16 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   (the default) or `all-at-once`, which Agent Runway sends only for a sandbox environment. The optional `target.externalId` (`docs/APP_DELIVERY.md#계정`) goes to every `aws sts assume-role` of `target.sh`. The optional
   `target.installScript` (`docs/APP_DELIVERY.md#설치-스크립트`) runs on each instance before the app, as the prebuild hook `00-install.sh` of the EB
   bundle. A non-zero exit fails the Deployment.
+- `charts/ci` runs agent* repository CI in namespace `agent-ci` (`charts/ci/README.md`). argocd-env-addons registers it:
+  AppProject `ci` (`charts/argo-cd`) and ApplicationSet `agent-ci` (`addons/eks/agent-ci.yaml`), which sets `hooks.host` and
+  `apiServer.cidrs`. AppProject `ci` allows only the kinds this chart renders; adding a kind needs a change there too.
+  The webhook payload is a hint. A Sensor passes only `repo`, `sha`, `ref`, `event` and `pr`, its
+  string filters are anchored patterns and require the `X-Hub-Signature-256` header, and its Workflow sets only `workflowTemplateRef` and `arguments` (the
+  controller's `templateReferencing: Strict`). The verify steps read the parameters as env, never inside a script. They run as
+  `ci-verify`, which has no AWS identity and no token in the step containers; only the `checkout` init containers mount
+  the read-only deploy key, and they fetch the repository fixed in the template. `scripts/ci_contract.py` checks these rules.
+- `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
+  needs that file; the chart refuses a repository without one.
 
 ## Validation
 

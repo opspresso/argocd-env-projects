@@ -483,10 +483,31 @@ fails "another namespace is refused" "namespace app-todo-dev" check <<<"${rds/na
 fails "a duplicate name is refused" "uniquely named" check <<<"$(printf '%s\n---\n%s' "$rds" "$rds")"
 fails "a manifest that is not YAML is refused" "" check <<<"kind: [unclosed"
 
+# charts/ci: the GitHub webhook, Sensors and verify WorkflowTemplates of agent* repository CI.
+ci=$(helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}')
+fails "the CI webhook host is required" "hooks.host is required" \
+  helm template ci charts/ci --namespace agent-ci --set 'apiServer.cidrs={172.20.0.1/32}'
+fails "the CI API server address is required" "apiServer.cidrs is required" \
+  helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev
+fails "a repository without a verify WorkflowTemplate is refused" "files/other-verify.yaml is missing" \
+  helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}' \
+  --set 'repositories[0].owner=opspresso' --set 'repositories[0].name=other' --set 'repositories[0].checkoutKeyKey=/k8s/x'
+refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
+expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
+expect "the webhook secret comes from Secrets Manager" 'key: "/k8s/common/agent-ci-github-webhook-secret"' "$ci"
+expect "the checkout key of agent-plugins comes from Secrets Manager" 'key: "/k8s/common/agent-ci-checkout/agent-plugins"' "$ci"
+expect "verify Pods reach the API server on 443" 'cidr: 172.20.0.1/32' "$ci"
+# Every line that is not "ok" fails, a Python traceback included.
+while IFS= read -r line; do
+  case "$line" in "ok   "*) pass "${line#ok   }" ;; *) fail "${line#FAIL }" ;; esac
+done < <(python3 scripts/ci_contract.py <<<"$ci" 2>&1 || true)
+
 if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.
   if argo lint --offline charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml >/dev/null; then
     pass "argo lint accepts the WorkflowTemplates"; else fail "argo lint accepts the WorkflowTemplates"; fi
+  if argo lint --offline charts/ci/files/*-verify.yaml >/dev/null; then
+    pass "argo lint accepts the CI WorkflowTemplates"; else fail "argo lint accepts the CI WorkflowTemplates"; fi
 else
   echo "skip argo lint (argo CLI not installed)"
 fi

@@ -1,0 +1,75 @@
+# ci-events runs the EventBus and the EventSource, which call no Kubernetes API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-events
+automountServiceAccountToken: false
+---
+# ci-sensor creates the Workflows of the Sensors, and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-sensor
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-sensor
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-sensor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-sensor
+subjects:
+  - kind: ServiceAccount
+    name: ci-sensor
+    namespace: {{ .Release.Namespace }}
+---
+# ci-verify runs repository code: no AWS identity (no Pod Identity association, no role annotation), no Kubernetes
+# token in the step containers, and egress limited by NetworkPolicy ci-verify.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-verify
+automountServiceAccountToken: false
+---
+# Argo mounts this token into the executor (wait container) only; the steps set automountServiceAccountToken: false.
+# The name is Argo's convention.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-verify.service-account-token
+  annotations:
+    kubernetes.io/service-account.name: ci-verify
+type: kubernetes.io/service-account-token
+---
+# The Argo executor reports step results through WorkflowTaskResults.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-executor
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflowtaskresults]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-executor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-executor
+subjects:
+  - kind: ServiceAccount
+    name: ci-verify
+    namespace: {{ .Release.Namespace }}

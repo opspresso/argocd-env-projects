@@ -1,0 +1,108 @@
+{{- /*
+One Sensor per repository. The webhook payload is a hint: the Sensor passes only repo, sha, ref, event and pr, and
+the WorkflowTemplate checks them and re-derives every fact from git. Filter values are regular expressions; each is
+anchored. A Workflow carries workflowTemplateRef and arguments only. The controller's templateReferencing: Strict
+refuses identity and Pod fields (serviceAccountName, templates, podSpecPatch) in a Workflow, and ci-sensor is the only
+ServiceAccount that may create Workflows in agent-ci.
+*/}}
+{{- range .Values.repositories }}
+{{- $template := printf "%s-verify" .name }}
+{{- if not ($.Files.Get (printf "files/%s.yaml" $template)) }}{{ fail (printf "files/%s.yaml is missing" $template) }}{{ end }}
+{{- $repo := printf "^%s/%s$" (.owner | regexQuoteMeta) (.name | regexQuoteMeta) }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Sensor
+metadata:
+  name: {{ .name }}
+spec:
+  eventBusName: default
+  template:
+    serviceAccountName: ci-sensor
+    metadata:
+      labels:
+        ci.opspresso.com/role: sensor
+    securityContext:
+      runAsUser: 9731
+      runAsGroup: 9731
+      runAsNonRoot: true
+      seccompProfile: {type: RuntimeDefault}
+    container:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 128Mi}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+  dependencies:
+    # pull_request opened, synchronize or reopened: verify the head commit of the pull request.
+    - name: pullRequest
+      eventSourceName: github
+      eventName: repos
+      filters:
+        data:
+          # Defence in depth: GitHub sends this header only when the webhook has a secret. The EventSource checks the
+          # signature itself, and checks nothing when its secret is empty.
+          - {path: headers.X-Hub-Signature-256.0, type: string, value: ["^sha256=[0-9a-f]{64}$"]}
+          - {path: body.X-GitHub-Event, type: string, value: ["^pull_request$"]}
+          - {path: body.action, type: string, value: ["^opened$", "^synchronize$", "^reopened$"]}
+          - {path: body.repository.full_name, type: string, value: [{{ $repo | quote }}]}
+          - {path: body.pull_request.head.sha, type: string, value: ["^[0-9a-f]{40}$"]}
+    # A push to main: verify the new head of main. A deleted branch has no commit to verify.
+    - name: mainPush
+      eventSourceName: github
+      eventName: repos
+      filters:
+        data:
+          - {path: headers.X-Hub-Signature-256.0, type: string, value: ["^sha256=[0-9a-f]{64}$"]}
+          - {path: body.X-GitHub-Event, type: string, value: ["^push$"]}
+          - {path: body.ref, type: string, value: ["^refs/heads/main$"]}
+          - {path: body.deleted, type: bool, value: ["false"]}
+          - {path: body.repository.full_name, type: string, value: [{{ $repo | quote }}]}
+          - {path: body.after, type: string, value: ["^[0-9a-f]{40}$"]}
+  triggers:
+    {{- range list "pullRequest" "mainPush" }}
+    - template:
+        name: {{ $template }}-{{ . | kebabcase }}
+        # Each trigger fires on its own dependency; without conditions a trigger waits for every dependency.
+        conditions: {{ . }}
+        k8s:
+          operation: create
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: {{ $template }}-
+              spec:
+                workflowTemplateRef:
+                  name: {{ $template }}
+                arguments:
+                  parameters:
+                    - {name: repo, value: ""}
+                    - {name: sha, value: ""}
+                    - {name: ref, value: ""}
+                    - {name: event, value: {{ if eq . "pullRequest" }}pull_request{{ else }}push{{ end }}}
+                    - {name: pr, value: ""}
+          parameters:
+            - src: {dependencyName: {{ . }}, dataKey: body.repository.full_name}
+              dest: spec.arguments.parameters.0.value
+            {{- if eq . "pullRequest" }}
+            - src: {dependencyName: {{ . }}, dataKey: body.pull_request.head.sha}
+              dest: spec.arguments.parameters.1.value
+            - src: {dependencyName: {{ . }}, dataKey: body.pull_request.head.ref}
+              dest: spec.arguments.parameters.2.value
+            - src: {dependencyName: {{ . }}, dataKey: body.number}
+              dest: spec.arguments.parameters.4.value
+            {{- else }}
+            - src: {dependencyName: {{ . }}, dataKey: body.after}
+              dest: spec.arguments.parameters.1.value
+            - src: {dependencyName: {{ . }}, dataKey: body.ref}
+              dest: spec.arguments.parameters.2.value
+            {{- end }}
+      retryStrategy:
+        steps: 3
+        duration: 2s
+        factor: 2
+    {{- end }}
+{{- end }}
