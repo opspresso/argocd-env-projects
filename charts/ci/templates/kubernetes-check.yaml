@@ -1,0 +1,228 @@
+{{- if include "ci.kubernetesCheck" . }}
+{{- if not .Values.scratchRegistry }}{{ fail "scratchRegistry is required when a repository sets kubernetesCheck" }}{{ end }}
+{{- $ns := .Values.kubernetesCheck.namespace }}
+{{- $image := printf "%s/agent-forge-sandbox@sha256:" .Values.scratchRegistry }}
+# The agent-forge Kubernetes check (scripts/kubernetes-check.ts) runs its Sandbox Jobs here, on eks-demo. The check is
+# repository code with the token of ci-forge-kube (docker.namespace). These bound what it can start: Pod Security
+# baseline, admission policy agent-ci-forge-sandboxes, the ResourceQuota ci-ceiling that only Argo CD writes, and a
+# NetworkPolicy that leaves DNS and the API server only. No other ServiceAccount here holds a permission.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+# The Sandbox Pods: no token, no permission (the Forge Job spec names this account).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+# The identity the check gives Forge's Kubernetes provider, with the RBAC of a Forge installation
+# (agent-forge deploy/kubernetes-rbac.yaml): Jobs, Pods to read and exec into, no direct Pod create, no Secrets.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: controller
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: controller
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: controller
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: controller
+subjects:
+  - kind: ServiceAccount
+    name: controller
+    namespace: {{ $ns }}
+---
+# The check itself (ci-forge-kube): a short-lived token of controller, the quota sandbox-count that it creates, patches
+# and deletes, the Pod deletion of its disruption test, events for diagnostics, and the cleanup of its Jobs.
+# Creating a ResourceQuota can only add limits; ci-ceiling stays out of reach.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-forge-check
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [controller]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [resourcequotas]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [resourcequotas]
+    resourceNames: [sandbox-count]
+    verbs: [get, patch, delete]
+  - apiGroups: [""]
+    resources: [resourcequotas]
+    resourceNames: [ci-ceiling]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, list]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-forge-check
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-forge-check
+subjects:
+  - kind: ServiceAccount
+    name: ci-forge-kube
+    namespace: {{ .Values.docker.namespace }}
+---
+# The ceiling of the namespace. Argo CD owns it and the check cannot change it; the check's own sandbox-count can only
+# tighten it. The label marks the namespace as prepared for the check (kubernetes-check.ts refuses one without it).
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ci-ceiling
+  namespace: {{ $ns }}
+  labels:
+    ci.opspresso.com/forge-check: "true"
+spec:
+  hard:
+    pods: {{ .Values.kubernetesCheck.maxPods | quote }}
+    count/jobs.batch: {{ .Values.kubernetesCheck.maxPods | quote }}
+    requests.cpu: {{ .Values.kubernetesCheck.maxPods | quote }}
+    requests.memory: {{ printf "%dGi" (int .Values.kubernetesCheck.maxPods) }}
+    limits.memory: {{ printf "%dGi" (mul 2 (int .Values.kubernetesCheck.maxPods)) }}
+    persistentvolumeclaims: "0"
+    services: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ci
+  namespace: {{ $ns }}
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 100m, memory: 128Mi}
+      default: {cpu: "1", memory: 512Mi}
+      max: {cpu: "1", memory: 1Gi}
+---
+# Sandbox Pods take no connections and reach DNS and the API server only (the check's Service DNS/TCP probe of
+# kubernetes.default). The NodeClass is DefaultDeny, so nothing else is open.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-sandboxes
+  namespace: {{ $ns }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        {{- range .Values.dns.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        {{- range .Values.apiServer.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+---
+# RBAC cannot limit the Pod spec of a Job the check writes. This policy does, for every Pod created or changed here:
+# its own user namespace, the CI NodePool, the empty sandbox account without a token, and an image from the scratch
+# registry by digest. Pod Security baseline refuses privileged, host namespaces and host paths.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-ci-forge-sandboxes
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  variables:
+    - name: image
+      expression: "'{{ $image }}'"
+  validations:
+    - expression: "has(object.spec.hostUsers) && object.spec.hostUsers == false"
+      message: "Pods here run in their own user namespace (hostUsers: false)."
+    - expression: >-
+        has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
+        && object.spec.nodeSelector['karpenter.sh/nodepool'] == '{{ .Values.kubernetesCheck.nodePool }}'
+      message: "Pods here select nodeSelector karpenter.sh/nodepool: {{ .Values.kubernetesCheck.nodePool }}."
+    - expression: >-
+        !has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
+        && t.key in ['agent-forge/workspace', 'node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'])
+      message: "Pods here tolerate only the Sandbox taint agent-forge/workspace."
+    - expression: >-
+        object.spec.serviceAccountName == 'sandbox' && has(object.spec.automountServiceAccountToken)
+        && object.spec.automountServiceAccountToken == false
+      message: "Pods here run as ServiceAccount sandbox without a token."
+    - expression: >-
+        !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources)
+        || v.projected.sources.all(s, !has(s.serviceAccountToken)))
+      message: "Pods here mount no ServiceAccount token."
+    - expression: >-
+        object.spec.containers.all(c, c.image.startsWith(variables.image))
+        && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, c.image.startsWith(variables.image)))
+        && (!has(object.spec.ephemeralContainers)
+        || object.spec.ephemeralContainers.all(c, c.image.startsWith(variables.image)))
+      message: "Pods here run images from {{ $image }} only."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-ci-forge-sandboxes
+spec:
+  policyName: agent-ci-forge-sandboxes
+  validationActions: [Deny]
+{{- end }}

@@ -1,12 +1,15 @@
 {{- /*
 One Sensor per repository. The webhook payload is a hint: the Sensor passes only repo, sha, ref, event, pr and base, and
 the WorkflowTemplate checks them and re-derives every fact from git. Filter values are regular expressions; each is
-anchored. A Workflow carries workflowTemplateRef and arguments only. The controller's templateReferencing: Strict
-refuses identity and Pod fields (serviceAccountName, templates, podSpecPatch) in a Workflow, and ci-sensor is the only
-ServiceAccount that may create Workflows in agent-ci.
+anchored. A pull request runs only from a branch of the repository itself: a fork's code gets no CI. The Workflow is
+created in the namespace of its WorkflowTemplate (ci.repoNamespace: docker.namespace for a repository with docker,
+else the release namespace) and carries workflowTemplateRef and arguments only. The controller's templateReferencing:
+Strict refuses identity and Pod fields (serviceAccountName, templates, podSpecPatch) in a Workflow, and ci-sensor is
+the only ServiceAccount that may create Workflows in those namespaces.
 */}}
 {{- range .Values.repositories }}
 {{- $template := printf "%s-verify" .name }}
+{{- $namespace := include "ci.repoNamespace" (dict "root" $ "repo" .) }}
 {{- if not ($.Files.Get (printf "files/%s.yaml" $template)) }}{{ fail (printf "files/%s.yaml is missing" $template) }}{{ end }}
 {{- $repo := printf "^%s/%s$" (.owner | regexQuoteMeta) (.name | regexQuoteMeta) }}
 ---
@@ -48,6 +51,8 @@ spec:
           - {path: body.X-GitHub-Event, type: string, value: ["^pull_request$"]}
           - {path: body.action, type: string, value: ["^opened$", "^synchronize$", "^reopened$"]}
           - {path: body.repository.full_name, type: string, value: [{{ $repo | quote }}]}
+          # Only branches of the repository itself: a pull request from a fork runs no CI.
+          - {path: body.pull_request.head.repo.full_name, type: string, value: [{{ $repo | quote }}]}
           - {path: body.pull_request.head.sha, type: string, value: ["^[0-9a-f]{40}$"]}
           - {path: body.pull_request.base.sha, type: string, value: ["^[0-9a-f]{40}$"]}
     # A push to main: verify the new head of main. A deleted branch has no commit to verify. The base is the previous
@@ -78,6 +83,7 @@ spec:
               kind: Workflow
               metadata:
                 generateName: {{ $template }}-
+                namespace: {{ $namespace }}
               spec:
                 workflowTemplateRef:
                   name: {{ $template }}

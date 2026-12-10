@@ -85,13 +85,20 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   `target.installScript` (`docs/APP_DELIVERY.md#설치-스크립트`) runs on each instance before the app, as the prebuild hook `00-install.sh` of the EB
   bundle. A non-zero exit fails the Deployment.
 - `charts/ci` runs agent* repository CI in namespace `agent-ci` (`charts/ci/README.md`). argocd-env-addons registers it:
-  AppProject `ci` (`charts/argo-cd`) and ApplicationSet `agent-ci` (`addons/eks/agent-ci.yaml`), which sets `hooks.host` and
-  `apiServer.cidrs`. AppProject `ci` allows only the kinds this chart renders; adding a kind needs a change there too.
+  AppProject `ci` (`charts/argo-cd`) and ApplicationSet `agent-ci` (`addons/eks/agent-ci.yaml`), which sets `hooks.host`,
+  `apiServer.cidrs` and `scratchRegistry`. AppProject `ci` allows only the kinds and the cluster-scoped names this chart
+  renders; adding one needs a change there too.
   The webhook payload is a hint. A Sensor passes only `repo`, `sha`, `ref`, `event`, `pr` and `base` (both commits filtered as full SHAs), its
-  string filters are anchored patterns and require the `X-Hub-Signature-256` header, and its Workflow sets only `workflowTemplateRef` and `arguments` (the
-  controller's `templateReferencing: Strict`). The verify steps read the parameters as env, never inside a script. They run as
-  `ci-verify`, which has no AWS identity and no token in the step containers; only the `checkout` init containers mount
-  the read-only deploy key, and they fetch the repository fixed in the template. `scripts/ci_contract.py` checks these rules.
+  string filters are anchored patterns, require the `X-Hub-Signature-256` header and accept a pull request only from a branch of the repository itself,
+  and its Workflow sets only `workflowTemplateRef` and `arguments` (the controller's `templateReferencing: Strict`), in the namespace of that
+  WorkflowTemplate. The verify steps read the parameters as env, never inside a script. Steps run as `ci-verify`, which has no AWS identity and no
+  token in the step containers. Only init containers named `checkout*` mount a read-only deploy key, and they fetch the repository fixed in the template.
+- A repository with `docker: true` runs in `docker.namespace` (`agent-ci-docker`, Pod Security privileged). Only its `dind` sidecar is privileged, on a
+  NodePool that holds no other workload. Two template-level identities exist there, and no step that runs repository code holds AWS:
+  `ci-forge-publish` (Pod Identity push to the scratch registry) runs pinned images without a checkout, and `ci-forge-kube` (Role `ci-forge-check` in
+  `kubernetesCheck.namespace`) holds the mutex of that namespace. Pods in `kubernetesCheck.namespace` pass admission policy
+  `agent-ci-forge-sandboxes`, whose image prefix comes from `scratchRegistry`; CI cannot write its ResourceQuota `ci-ceiling`.
+  Pull requests run the Kubernetes check only when `kubernetesCheck.onPullRequest` is true. `scripts/ci_contract.py` checks these rules.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

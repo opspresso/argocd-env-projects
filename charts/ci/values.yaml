@@ -16,10 +16,41 @@ github:
     - github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
 # The repositories whose webhooks start CI. Each has a Sensor of the same name, a WorkflowTemplate
 # files/<name>-verify.yaml and, in Secrets Manager, the private key of a read-only deploy key of that repository only.
+# docker: true runs the Workflows in docker.namespace, where a step may run a privileged Docker daemon.
+# extraCheckouts: read-only deploy keys of other repositories that the Workflow checks out (secret ci-checkout-<name>).
+# kubernetesCheck: true creates kubernetesCheck.namespace for the Kubernetes check of the Workflow.
 repositories:
   - owner: opspresso
     name: agent-plugins
     checkoutKeyKey: /k8s/common/agent-ci-checkout/agent-plugins
+  - owner: opspresso
+    name: agent-forge
+    checkoutKeyKey: /k8s/common/agent-ci-checkout/agent-forge
+    docker: true
+    extraCheckouts:
+      # The central Models contract fixture of the runtime checks.
+      - name: agent-models
+        checkoutKeyKey: /k8s/common/agent-ci-checkout/agent-models
+    kubernetesCheck: true
+# The namespace of the Workflows that run a privileged Docker daemon (Pod Security privileged). Only the dind sidecar of
+# their Docker step is privileged; the WorkflowTemplate places that step on a tainted NodePool (gha-runners) that holds
+# no other workload. Their WorkflowTemplates name this namespace (scripts/ci_contract.py compares them).
+docker:
+  namespace: agent-ci-docker
+# The ECR prefix of the CI scratch repositories (argocd-env-addons env: agent_ci.scratch_registry), for example
+# 123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci. Required with docker: the publish step pushes there, and
+# kubernetesCheck.namespace admits only images from <scratchRegistry>/agent-forge-sandbox.
+scratchRegistry: ""
+# The namespace where the agent-forge Kubernetes check starts Sandbox Jobs (Pod Security baseline). Admission policy
+# agent-ci-forge-sandboxes admits only Pods with hostUsers: false on nodePool from the scratch registry.
+kubernetesCheck:
+  namespace: agent-ci-forge
+  nodePool: ci-sandboxes
+  # Run the check for pull requests too, not only for pushes to main. Turn it on only when the admission policy,
+  # the NodePool, the quotas and the NetworkPolicy of the namespace are live.
+  onPullRequest: false
+  # Sandbox Pods at a time; keep equal to ci_sandbox_max_pods (terraform-env-opsp 7-eks-shared). Each takes 1 CPU.
+  maxPods: 3
 # The Kubernetes API server that verify Pods reach on 443 (the Argo executor reports step results there): the Service
 # IP of `kubernetes` in the default namespace. Do not list the control plane endpoint IPs; they change with it.
 apiServer:

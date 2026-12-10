@@ -484,18 +484,24 @@ fails "a duplicate name is refused" "uniquely named" check <<<"$(printf '%s\n---
 fails "a manifest that is not YAML is refused" "" check <<<"kind: [unclosed"
 
 # charts/ci: the GitHub webhook, Sensors and verify WorkflowTemplates of agent* repository CI.
-ci=$(helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}')
+ci_set=(--namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}'
+  --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci)
+ci=$(helm template ci charts/ci "${ci_set[@]}")
 fails "the CI webhook host is required" "hooks.host is required" \
-  helm template ci charts/ci --namespace agent-ci --set 'apiServer.cidrs={172.20.0.1/32}'
+  helm template ci charts/ci "${ci_set[@]}" --set hooks.host=
 fails "the CI API server address is required" "apiServer.cidrs is required" \
-  helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev
+  helm template ci charts/ci "${ci_set[@]}" --set 'apiServer.cidrs=null'
+fails "a Docker repository needs the scratch registry" "scratchRegistry is required" \
+  helm template ci charts/ci "${ci_set[@]}" --set scratchRegistry=
 fails "a repository without a verify WorkflowTemplate is refused" "files/other-verify.yaml is missing" \
-  helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}' \
+  helm template ci charts/ci "${ci_set[@]}" \
   --set 'repositories[0].owner=opspresso' --set 'repositories[0].name=other' --set 'repositories[0].checkoutKeyKey=/k8s/x'
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
 expect "the webhook secret comes from Secrets Manager" 'key: "/k8s/common/agent-ci-github-webhook-secret"' "$ci"
 expect "the checkout key of agent-plugins comes from Secrets Manager" 'key: "/k8s/common/agent-ci-checkout/agent-plugins"' "$ci"
+expect "the checkout keys of agent-forge and agent-models come from Secrets Manager" \
+  'key: "/k8s/common/agent-ci-checkout/agent-models"' "$ci"
 expect "verify Pods reach the API server on 443" 'cidr: 172.20.0.1/32' "$ci"
 # Every line that is not "ok" fails, a Python traceback included.
 while IFS= read -r line; do

@@ -14,7 +14,7 @@ Agent Runway가 배포하는 앱의 GitOps 저장소입니다. Studio Agent가 A
 | `projects/<slug>/<env>/app.yaml` | Environment 하나의 `app` chart 값: 이미지 digest, 복제 수, port, env, 비밀이 아닌 Variable(ConfigMap), probe, 자원, 노드 architecture(`nodeSelector` `kubernetes.io/arch`, amd64는 NodePool taint `agentops.clush.net/arch=amd64:NoSchedule`의 toleration도). 시크릿 Variable은 Secrets Manager에서 ExternalSecret `app-env`로 받는다. `app-deploy`의 deploy 단계가 `charts/delivery/files/render.jq`로 Agent Runway의 선언에서 만든다 | `app-deploy` workflow가 쓰고 `app-remove` workflow가 지운다 |
 | `projects/<slug>/<env>/resources.yaml` | Environment 하나의 AWS 전용 리소스(kro 인스턴스 `RdsPostgres`·`S3Bucket`·`DynamoTable`). Agent Runway가 렌더링한 manifest를 `resource-sync`의 write 단계가 검사해 기록한다 | `resource-sync` workflow만 |
 | `projects/<slug>/<env>/resources/<name>.yaml` | Kubernetes 전용 리소스 하나의 chart 이름·버전과 값(`postgres`·`valkey`, opspresso/helm-charts). ApplicationSet `project-resources`가 파일마다 Application `app-<project>-<env>-<name>-<id 8자리>`를 만든다 | `resource-sync` workflow만 |
-| `charts/ci/` | namespace `agent-ci`의 agent* 저장소 CI. GitHub webhook을 받는 Argo Events EventBus·EventSource·Sensor, webhook 경로만 여는 HTTPRoute, 저장소별 verify WorkflowTemplate, 단계별 ServiceAccount·RBAC·NetworkPolicy·ResourceQuota·LimitRange. [charts/ci/README.md](charts/ci/README.md) 참고 | 운영자(PR) |
+| `charts/ci/` | agent* 저장소 CI(namespace `agent-ci`, Docker 검사는 `agent-ci-docker`, agent-forge Kubernetes 검사는 `agent-ci-forge`). GitHub webhook을 받는 Argo Events EventBus·EventSource·Sensor, webhook 경로만 여는 HTTPRoute, 저장소별 verify WorkflowTemplate, 단계별 ServiceAccount·RBAC·NetworkPolicy·ResourceQuota·LimitRange, Sandbox Pod admission policy. [charts/ci/README.md](charts/ci/README.md) 참고 | 운영자(PR) |
 | `scripts/test.sh` | 세 chart를 Argo CD와 같은 parameter로 렌더링하고 계약을 검사한다 | |
 
 Argo CD 객체는 [argocd-env-addons](https://github.com/opspresso/argocd-env-addons)의 `charts/argo-cd`가 선언합니다.
@@ -22,7 +22,7 @@ Argo CD 객체는 [argocd-env-addons](https://github.com/opspresso/argocd-env-ad
 - AppProject `projects`: `app-*` namespace(단, `app-delivery` 제외)에 `charts/app`이 만드는 종류와 플랫폼 kro 인스턴스 종류만 허용합니다.
 - AppProject `delivery`: `app-delivery` namespace(CronWorkflow 포함)와 `delivery-verify` ClusterRole만 허용합니다.
 - Application `app-delivery`: `charts/delivery`를 동기화합니다.
-- AppProject `ci`와 ApplicationSet `agent-ci`(argocd-env-addons `addons/eks/agent-ci.yaml`): `charts/ci`를 namespace `agent-ci`에 동기화합니다([charts/ci/README.md](charts/ci/README.md#등록)).
+- AppProject `ci`와 ApplicationSet `agent-ci`(argocd-env-addons `addons/eks/agent-ci.yaml`): `charts/ci`를 namespace `agent-ci`에 동기화합니다. chart가 namespace `agent-ci-docker`와 `agent-ci-forge`를 직접 만듭니다([charts/ci/README.md](charts/ci/README.md#등록)).
 - ApplicationSet `projects`: `projects/<slug>/<env>` 디렉터리마다 Application `app-<slug>-<env>`를 만듭니다.
   환경 목록을 따로 두지 않습니다. Agent Runway가 디렉터리를 쓴 환경이 곧 배포 대상입니다. Application은 `charts/app`(값: `app.yaml`)과 `resources.yaml`을 함께 동기화합니다.
   Project·Environment·namespace·도메인은 디렉터리 경로와 클러스터 설정에서 정하고, `charts/app`의 guard가 검사합니다.
