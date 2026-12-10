@@ -435,6 +435,9 @@ spec:
         - name: cleanup
           image: &kubectl registry.k8s.io/kubectl:v1.37.2
           command: [/bin/kubectl]
+          # kubectl finds the Pod's ServiceAccount only without a kubeconfig and without client override flags. Do not
+          # add --request-timeout or --kubeconfig: with either, kubectl v1.37 ignores KUBERNETES_SERVICE_HOST and calls
+          # localhost:8080. Command flags such as --timeout and --wait are safe.
           args: &cleanup [--namespace=agent-ci-forge, delete, jobs, --selector=app.kubernetes.io/name=agent-forge-sandbox, --cascade=foreground, --wait=true, --timeout=180s, --ignore-not-found]
           securityContext: *unprivileged
           resources: *small
@@ -490,6 +493,7 @@ spec:
       container:
         image: *kubectl
         command: [/bin/kubectl]
+        # The arguments of the cleanup init container above; the same rule on kubectl flags applies.
         args: *cleanup
         securityContext: *unprivileged
         resources: *small
