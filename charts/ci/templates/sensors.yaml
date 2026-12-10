@@ -1,5 +1,5 @@
 {{- /*
-One Sensor per repository. The webhook payload is a hint: the Sensor passes only repo, sha, ref, event and pr, and
+One Sensor per repository. The webhook payload is a hint: the Sensor passes only repo, sha, ref, event, pr and base, and
 the WorkflowTemplate checks them and re-derives every fact from git. Filter values are regular expressions; each is
 anchored. A Workflow carries workflowTemplateRef and arguments only. The controller's templateReferencing: Strict
 refuses identity and Pod fields (serviceAccountName, templates, podSpecPatch) in a Workflow, and ci-sensor is the only
@@ -35,7 +35,8 @@ spec:
         capabilities:
           drop: [ALL]
   dependencies:
-    # pull_request opened, synchronize or reopened: verify the head commit of the pull request.
+    # pull_request opened, synchronize or reopened: verify the head commit of the pull request. The base commit is the
+    # tip of the base branch; the changes step compares the head with their merge base.
     - name: pullRequest
       eventSourceName: github
       eventName: repos
@@ -48,7 +49,9 @@ spec:
           - {path: body.action, type: string, value: ["^opened$", "^synchronize$", "^reopened$"]}
           - {path: body.repository.full_name, type: string, value: [{{ $repo | quote }}]}
           - {path: body.pull_request.head.sha, type: string, value: ["^[0-9a-f]{40}$"]}
-    # A push to main: verify the new head of main. A deleted branch has no commit to verify.
+          - {path: body.pull_request.base.sha, type: string, value: ["^[0-9a-f]{40}$"]}
+    # A push to main: verify the new head of main. A deleted branch has no commit to verify. The base is the previous
+    # head of main (all zeros when the push created main).
     - name: mainPush
       eventSourceName: github
       eventName: repos
@@ -60,6 +63,7 @@ spec:
           - {path: body.deleted, type: bool, value: ["false"]}
           - {path: body.repository.full_name, type: string, value: [{{ $repo | quote }}]}
           - {path: body.after, type: string, value: ["^[0-9a-f]{40}$"]}
+          - {path: body.before, type: string, value: ["^[0-9a-f]{40}$"]}
   triggers:
     {{- range list "pullRequest" "mainPush" }}
     - template:
@@ -84,6 +88,7 @@ spec:
                     - {name: ref, value: ""}
                     - {name: event, value: {{ if eq . "pullRequest" }}pull_request{{ else }}push{{ end }}}
                     - {name: pr, value: ""}
+                    - {name: base, value: ""}
           parameters:
             - src: {dependencyName: {{ . }}, dataKey: body.repository.full_name}
               dest: spec.arguments.parameters.0.value
@@ -94,11 +99,15 @@ spec:
               dest: spec.arguments.parameters.2.value
             - src: {dependencyName: {{ . }}, dataKey: body.number}
               dest: spec.arguments.parameters.4.value
+            - src: {dependencyName: {{ . }}, dataKey: body.pull_request.base.sha}
+              dest: spec.arguments.parameters.5.value
             {{- else }}
             - src: {dependencyName: {{ . }}, dataKey: body.after}
               dest: spec.arguments.parameters.1.value
             - src: {dependencyName: {{ . }}, dataKey: body.ref}
               dest: spec.arguments.parameters.2.value
+            - src: {dependencyName: {{ . }}, dataKey: body.before}
+              dest: spec.arguments.parameters.5.value
             {{- end }}
       retryStrategy:
         steps: 3

@@ -87,7 +87,7 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - `charts/ci` runs agent* repository CI in namespace `agent-ci` (`charts/ci/README.md`). argocd-env-addons registers it:
   AppProject `ci` (`charts/argo-cd`) and ApplicationSet `agent-ci` (`addons/eks/agent-ci.yaml`), which sets `hooks.host` and
   `apiServer.cidrs`. AppProject `ci` allows only the kinds this chart renders; adding a kind needs a change there too.
-  The webhook payload is a hint. A Sensor passes only `repo`, `sha`, `ref`, `event` and `pr`, its
+  The webhook payload is a hint. A Sensor passes only `repo`, `sha`, `ref`, `event`, `pr` and `base` (both commits filtered as full SHAs), its
   string filters are anchored patterns and require the `X-Hub-Signature-256` header, and its Workflow sets only `workflowTemplateRef` and `arguments` (the
   controller's `templateReferencing: Strict`). The verify steps read the parameters as env, never inside a script. They run as
   `ci-verify`, which has no AWS identity and no token in the step containers; only the `checkout` init containers mount
