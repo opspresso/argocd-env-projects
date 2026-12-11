@@ -281,6 +281,35 @@ for policy in policies:
 
 # WorkflowTemplates.
 publishers = {"ci-forge-publish"}
+# A step gets a Kubernetes API token only from a projected volume. Argo 4.1.6 copies automountServiceAccountToken into
+# the Pod only when it is false (workflow/controller/workflowpod.go setupServiceAccount); a template's true leaves the
+# Pod field unset, and these ServiceAccounts' own false then mounts nothing.
+TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount"
+# The accounts that a Role binds, other than the executor: a step that runs as one of them calls the API.
+api_accounts = {(s.get("namespace", namespace(b)), s["name"]) for b in objects("RoleBinding") for s in b["subjects"]
+                if s["kind"] == "ServiceAccount" and s["name"] != "ci-verify"}
+
+
+def token_volumes(template):
+    """Names of the template's volumes that project a ServiceAccount token of at most one hour, with the CA."""
+    names = set()
+    for v in template.get("volumes", []):
+        sources = v.get("projected", {}).get("sources", [])
+        tokens = [x["serviceAccountToken"] for x in sources if "serviceAccountToken" in x]
+        ca = [x["configMap"] for x in sources if x.get("configMap", {}).get("name") == "kube-root-ca.crt"]
+        if tokens and all(t.get("path") == "token" and 0 < t.get("expirationSeconds", 0) <= 3600 for t in tokens) and ca:
+            names.add(v["name"])
+    return names
+
+
+def projecting(spec):
+    """Names of the volumes that project a ServiceAccount token, valid or not."""
+    return {v["name"] for v in spec.get("volumes", []) if any("serviceAccountToken" in x for x in v.get("projected", {}).get("sources", []))}
+
+
+def projects_token(spec):
+    return bool(projecting(spec))
+
 # The NodePool of the privileged Docker step (terraform-env-opsp 7-eks-shared ci-docker) and its taint: its nodes run
 # nothing else, so the step's way to node root reaches no credential of another step.
 DOCKER_POOL, DOCKER_TAINT = "ci-docker", "opspresso.com/ci-docker"
@@ -293,13 +322,21 @@ for (ns, name), template in templates.items():
     for t in steps:
         account = t.get("serviceAccountName", "ci-verify")
         keys = [c["name"] for c in containers(t) if any(m["name"].startswith("checkout-key") for m in c.get("volumeMounts", []))]
-        if account in publishers:
-            check(f"{name}/{t['name']}: the AWS identity runs no repository checkout and mounts no deploy key",
-                  not keys and "automountServiceAccountToken" not in t)
-        elif account == "ci-forge-kube":
-            check(f"{name}/{t['name']}: the check token is the only token in the step", t.get("automountServiceAccountToken") is True)
+        check(f"{name}/{t['name']}: sets no automountServiceAccountToken, which Argo never writes as true",
+              "automountServiceAccountToken" not in t)
+        if (ns, account) in api_accounts:
+            volumes = token_volumes(t)
+            mounts = {c["name"]: [m["mountPath"] for m in c.get("volumeMounts", []) if m["name"] in volumes] for c in containers(t)}
+            check(f"{name}/{t['name']}: the {account} token reaches each container but checkout, at {TOKEN_PATH}, from a "
+                  "projected volume of one hour at most",
+                  len(volumes) == 1 and projecting(t) == volumes
+                  and all(paths == ([] if c.startswith("checkout") else [TOKEN_PATH]) for c, paths in mounts.items()))
         else:
-            check(f"{name}/{t['name']}: runs as ci-verify with no token", account == "ci-verify" and "automountServiceAccountToken" not in t)
+            check(f"{name}/{t['name']}: mounts no ServiceAccount token", not projects_token(t))
+        if account in publishers:
+            check(f"{name}/{t['name']}: the AWS identity runs no repository checkout and mounts no deploy key", not keys)
+        elif (ns, account) not in api_accounts:
+            check(f"{name}/{t['name']}: runs as ci-verify", account == "ci-verify")
         check(f"{name}/{t['name']}: only checkout init containers mount a deploy key",
               all(k.startswith("checkout") for k in keys)
               and all(c["name"] in [i["name"] for i in t.get("initContainers", [])] for c in containers(t) if c["name"] in keys))
@@ -311,8 +348,9 @@ for (ns, name), template in templates.items():
                                  and ns != RELEASE and pool == DOCKER_POOL and tolerated == [DOCKER_TAINT]))
         check(f"{name}/{t['name']}: only a privileged step runs on NodePool {DOCKER_POOL}",
               bool(privileged) or (pool != DOCKER_POOL and DOCKER_TAINT not in tolerated))
+    check(f"{name}: no Workflow-level volume projects a ServiceAccount token", not projects_token(spec))
     check(f"{name}: verify Pods carry the NetworkPolicy label", spec["podMetadata"]["labels"] == {"ci.opspresso.com/role": "verify"})
-    if any(t.get("automountServiceAccountToken") for t in spec["templates"]):
+    if any(projects_token(t) for t in spec["templates"]):
         check(f"{name}: a step with a ServiceAccount token has its Pod deleted when it ends, failed or not",
               spec.get("podGC") == {"strategy": "OnPodCompletion"})
     if spec.get("volumeClaimTemplates"):

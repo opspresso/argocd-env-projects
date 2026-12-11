@@ -22,7 +22,8 @@ spec:
   entrypoint: verify
   onExit: exit
   serviceAccountName: ci-verify
-  # Only the Argo executor (wait container) gets the ServiceAccount token; the step code does not.
+  # Only the Argo executor (wait container) gets the ServiceAccount token; the step code does not. The one exception
+  # is the ci-forge-kube token of the kubernetes and cleanup steps, mounted from their volume kube-token.
   automountServiceAccountToken: false
   executor:
     serviceAccountName: ci-verify
@@ -469,8 +470,12 @@ spec:
       synchronization:
         mutexes:
           - name: agent-ci-forge
+      # The Pod runs as ci-forge-kube, but Argo 4.1.6 copies automountServiceAccountToken into the Pod only when it is
+      # false (workflow/controller/workflowpod.go setupServiceAccount): a template-level true leaves the Pod field
+      # unset, and the ServiceAccount's own false then mounts nothing. The token therefore comes from the volume
+      # kube-token below, mounted only in the containers that call the API. The checkout init container and Argo's
+      # executor containers do not mount it; the executor keeps the ci-verify token (exec-sa-token).
       serviceAccountName: ci-forge-kube
-      automountServiceAccountToken: true
       nodeSelector: *arm64
       initContainers:
         - *checkout
@@ -478,15 +483,27 @@ spec:
         - name: cleanup
           image: &kubectl registry.k8s.io/kubectl:v1.37.2
           command: [/bin/kubectl]
-          # kubectl finds the Pod's ServiceAccount only without a kubeconfig and without client override flags. Do not
-          # add --request-timeout or --kubeconfig: with either, kubectl v1.37 ignores KUBERNETES_SERVICE_HOST and calls
-          # localhost:8080. Command flags such as --timeout and --wait are safe.
+          # kubectl uses the in-cluster config: the token, CA and namespace at the standard path, which only the
+          # kube-token mount provides. Without that mount kubectl calls localhost:8080 ("connection refused"). Do not
+          # add --request-timeout or --kubeconfig: with either, kubectl v1.37 also ignores the in-cluster config and
+          # calls localhost:8080. Command flags such as --timeout and --wait are safe.
           args: &cleanup [--namespace=agent-ci-forge, delete, jobs, --selector=app.kubernetes.io/name=agent-forge-sandbox, --cascade=foreground, --wait=true, --timeout=180s, --ignore-not-found]
           securityContext: *unprivileged
           resources: *small
+          volumeMounts:
+            - &kube-token-mount {name: kube-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
       volumes:
         - name: work
           emptyDir: {}
+        # The ci-forge-kube token in the layout of the in-cluster config. The kubelet requests it for this Pod, renews
+        # it before it expires, and it stops working when the Pod is deleted (podGC).
+        - &kube-token
+          name: kube-token
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+              - downwardAPI: {items: [{path: namespace, fieldRef: {apiVersion: v1, fieldPath: metadata.namespace}}]}
       container:
         image: *node
         command: [bash, -euo, pipefail, -c]
@@ -519,6 +536,7 @@ spec:
           limits: {memory: 4Gi}
         volumeMounts:
           - {name: work, mountPath: /work}
+          - *kube-token-mount
 
     # After every run that may have started the Kubernetes check: remove its Jobs, under the same mutex.
     - name: exit
@@ -531,12 +549,16 @@ spec:
       synchronization:
         mutexes:
           - name: agent-ci-forge
+      # The token comes from the volume kube-token, as in the kubernetes step above.
       serviceAccountName: ci-forge-kube
-      automountServiceAccountToken: true
+      volumes:
+        - *kube-token
       container:
         image: *kubectl
         command: [/bin/kubectl]
-        # The arguments of the cleanup init container above; the same rule on kubectl flags applies.
+        # The arguments of the cleanup init container above; the same rules on the token mount and kubectl flags apply.
         args: *cleanup
         securityContext: *unprivileged
         resources: *small
+        volumeMounts:
+          - *kube-token-mount
