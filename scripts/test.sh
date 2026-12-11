@@ -292,6 +292,10 @@ rules app-delivery-task-results \
   "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, p.name != 'kind' || !has(p.value) || p.value in ['container', 'artifact'])" \
   "Task results in app-delivery carry no output artifacts." \
   "!has(object.outputs) || !has(object.outputs.artifacts) || size(object.outputs.artifacts) == 0"
+# The env-cleanup CronWorkflow creates its Workflows with the spec shape that app-delivery-arguments admits: another
+# field there would make the policy refuse every run, and no one would see it.
+same "the env-cleanup CronWorkflow creates the Workflow shape that app-delivery-arguments admits" workflowTemplateRef \
+  "$(yq 'select(.kind == "CronWorkflow") | .spec.workflowSpec | keys | join(",")' <<<"$delivery")"
 expect "every output of the delivery steps is listed with its writers" \
   '^app-build-v2:checkout:revision app-build-v2:check-application:test-image app-build-v2:check-application:test app-build-v2:check-application:kind app-build-v2:check-application:build-image app-build-v2:check-application:arch app-build-v2:publish-image:image app-build-v2:publish-artifact:artifact app-deploy:verify:url app-deploy-eb:verify:url app-deploy-vmss:verify:url resource-sync:write:empty env-cleanup:scan:environments env-cleanup:live:live$' \
   "$(line all flat-outputs)"

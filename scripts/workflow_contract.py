@@ -212,12 +212,14 @@ FLAT_OUTPUTS = {
     ("app-build-v2", "check-application", "build-image"): ("/work/build-image", ["printf '%s\\n' \"$build_image\" > /work/build-image"]),
     # amd64 or arm64: the jq check stops the step on any other platform list.
     ("app-build-v2", "check-application", "arch"): ("/work/arch", ["printf '%s' \"$arch\" > /work/arch"]),
-    # The registry of the chart values, a checked project name and a digest that crane reads from the registry.
+    # The registry of the chart values, the project and a digest: crane must accept the same reference with the tag
+    # (no brace) and read the digest from the registry before the step writes the file.
     ("app-build-v2", "publish-image", "image"): ("/tmp/image", ['crane push /work/image.tar "$image" --image-refs /tmp/image',
                                                               "printf '%s/%s@%s' \"$REGISTRY\" \"$PROJECT\" \"$actual\" > /tmp/image"]),
     # One JSON object of a format, a URL of checked parts, a digest and a size (scripts/test_native_artifacts.py).
     ("app-build-v2", "publish-artifact", "artifact"): ("/tmp/artifact.json", []),
-    # https:// and a host of DNS name characters: app-deploy's render checks it, target.sh checks it for the VM Targets.
+    # https:// and the host, written only after the host answered with 2xx. target.sh admits only DNS name characters
+    # for the VM Targets.
     ("app-deploy", "verify", "url"): ("/tmp/url", ["printf '%s' \"$url\" > /tmp/url"]),
     ("app-deploy-eb", "verify", "url"): ("/tmp/url", ["printf '%s' \"$url\" > /tmp/url"]),
     ("app-deploy-vmss", "verify", "url"): ("/tmp/url", ["printf '%s' \"$url\" > /tmp/url"]),
