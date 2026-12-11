@@ -13,6 +13,7 @@ python3 scripts/test_native_artifacts.py
 python3 scripts/test_http_health.py
 python3 scripts/test_eb_isolation.py
 python3 scripts/test_vmss.py
+python3 scripts/test_parameters.py
 # A workload values file without a host.
 hostless=$(mktemp); trap 'rm -f "$hostless"' EXIT
 
@@ -204,7 +205,7 @@ contract=$(python3 scripts/workflow_contract.py)
 line() { grep -E "^$1 $2( |$)" <<<"$contract" | cut -d' ' -f3-; }
 build_yaml=$(cat charts/delivery/files/app-build-v2.yaml)
 expect "app-build-v2 keeps the step names Agent Runway maps" '^checkout check-application test build build-artifact publish-image publish-artifact$' "$(line app-build-v2 tasks)"
-expect "app-build-v2 takes the source archive and its commit" '^release project source revision applicationSha256 runtime platforms pipeline$' "$(line app-build-v2 parameters)"
+expect "app-build-v2 takes the source archive and its commit" '^release project source revision applicationSha256 runtime runtime-b64 platforms pipeline$' "$(line app-build-v2 parameters)"
 expect "app-build-v2 returns revision and its artifact identity" '^artifact image revision$' "$(line app-build-v2 outputs)"
 expect "builds from an archive are not serialized" '^$' "$(line app-build-v2 mutexes)"
 expect "the archive checkout has its ServiceAccount" '^delivery-source$' "$(yq 'select(.kind == "ServiceAccount" and .metadata.name == "delivery-source") | .metadata.name' <<<"$delivery")"
@@ -215,7 +216,7 @@ expect "each platform builds on a node of its architecture" 'inputs.parameters.a
 expect "steps run one at a time on the ReadWriteOnce work volume" '^1$' "$(yq '.spec.templates[] | select(.name == "release") | .parallelism' charts/delivery/files/app-build-v2.yaml)"
 refuse "no platform is emulated" 'qemu|binfmt' "$build_yaml"
 expect "app-deploy keeps the step names Agent Runway maps" '^deploy verify$' "$(line app-deploy tasks)"
-expect "app-deploy takes Agent Runway's parameters" '^deployment project environment image application host$' "$(line app-deploy parameters)"
+expect "app-deploy takes Agent Runway's parameters" '^deployment project environment image application application-b64 host$' "$(line app-deploy parameters)"
 expect "app-deploy returns url" '^url$' "$(line app-deploy outputs)"
 expect "app-remove keeps the step names Agent Runway maps, then cleans up" '^remove verify cleanup$' "$(line app-remove tasks)"
 expect "app-remove takes Agent Runway's parameters" '^deployment project environment$' "$(line app-remove parameters)"
@@ -231,18 +232,42 @@ expect "only deploy, remove, write and prune hold the deploy key, as delivery-gi
 expect "a changed declaration exits 3 for Agent Runway" 'exit 3' "$build_yaml"
 expect "a missing declaration exits 4 for Agent Runway" 'exit 4' "$build_yaml"
 expect "app-deploy-eb keeps app-deploy's step names" '^deploy verify$' "$(line app-deploy-eb tasks)"
-expect "app-deploy-eb takes the native artifact and Target" '^deployment project environment artifact application host target$' "$(line app-deploy-eb parameters)"
+expect "app-deploy-eb takes the native artifact and Target" '^deployment project environment artifact artifact-b64 application application-b64 host target target-b64$' "$(line app-deploy-eb parameters)"
 expect "app-deploy-eb returns url" '^url$' "$(line app-deploy-eb outputs)"
 expect "app-remove-eb keeps app-remove's step names" '^remove verify$' "$(line app-remove-eb tasks)"
-expect "app-remove-eb takes app-remove's parameters and the Target" '^deployment project environment target$' "$(line app-remove-eb parameters)"
+expect "app-remove-eb takes app-remove's parameters and the Target" '^deployment project environment target target-b64$' "$(line app-remove-eb parameters)"
 expect "app-deploy-vmss keeps app-deploy-eb's step names" '^deploy verify$' "$(line app-deploy-vmss tasks)"
-expect "app-deploy-vmss takes app-deploy-eb's parameters" '^deployment project environment artifact application host target$' "$(line app-deploy-vmss parameters)"
+expect "app-deploy-vmss takes app-deploy-eb's parameters" '^deployment project environment artifact artifact-b64 application application-b64 host target target-b64$' "$(line app-deploy-vmss parameters)"
 expect "app-deploy-vmss returns url" '^url$' "$(line app-deploy-vmss outputs)"
 expect "app-remove-vmss keeps app-remove-eb's step names" '^remove verify$' "$(line app-remove-vmss tasks)"
-expect "app-remove-vmss takes app-remove-eb's parameters" '^deployment project environment target$' "$(line app-remove-vmss parameters)"
+expect "app-remove-vmss takes app-remove-eb's parameters" '^deployment project environment target target-b64$' "$(line app-remove-vmss parameters)"
 for name in app-deploy-eb app-remove-eb app-deploy-vmss app-remove-vmss; do
   expect "$name shares the environment mutex" '^deploy-\{\{workflow\.parameters\.project\}\}-\{\{workflow\.parameters\.environment\}\}$' "$(line $name mutexes)"
 done
+# The controller evaluates double-brace text that reaches its substitution. Agent Runway's encoded parameters reach
+# every step that reads user text (workflow_contract.py), and two admission policies refuse what is left in
+# app-delivery: a Workflow argument with an opening double brace, and a task result with double braces.
+expect "every step that reads user text decodes the encoded parameter" \
+  '^app-build-v2:check-application:RUNTIME app-build-v2:publish-artifact:RUNTIME app-deploy:deploy:APPLICATION app-deploy:verify:APPLICATION ' \
+  "$(line all encoded-readers)"
+policy() { yq "select(.kind == \"ValidatingAdmissionPolicy\" and .metadata.name == \"$1\") | $2" <<<"$delivery"; }
+binding() { yq "select(.kind == \"ValidatingAdmissionPolicyBinding\" and .spec.policyName == \"$1\") | $2" <<<"$delivery"; }
+for name in app-delivery-arguments app-delivery-task-results; do
+  expect "$name covers app-delivery only and fails closed" '^app-delivery Fail$' \
+    "$(policy "$name" '.spec.matchConstraints.namespaceSelector.matchLabels."kubernetes.io/metadata.name" + " " + .spec.failurePolicy')"
+  expect "$name denies through one binding for every request" '^Deny none$' \
+    "$(binding "$name" '(.spec.validationActions | join(",")) + " " + (.spec.matchResources // "none")')"
+done
+expect "app-delivery-arguments checks every Workflow creation" '^argoproj.io workflows CREATE$' \
+  "$(policy app-delivery-arguments '.spec.matchConstraints.resourceRules[] | (.apiGroups | join(",")) + " " + (.resources | join(",")) + " " + (.operations | join(","))')"
+expect "app-delivery-arguments refuses an opening double brace in a name, value, default or enum value" \
+  "^!has\(object.spec.arguments\) \|\| !has\(object.spec.arguments.parameters\) \|\| object.spec.arguments.parameters.all\(p, \(\[p.name, has\(p.value\) \? p.value : '', has\(p.default\) \? p.default : ''\] \+ \(has\(p.enum\) \? p.enum : \[\]\)\) .all\(s, !s.contains\('\{\{'\)\)\)$" \
+  "$(policy app-delivery-arguments '.spec.validations[].expression')"
+expect "app-delivery-task-results checks every task result write" '^argoproj.io workflowtaskresults CREATE,UPDATE$' \
+  "$(policy app-delivery-task-results '.spec.matchConstraints.resourceRules[] | (.apiGroups | join(",")) + " " + (.resources | join(",")) + " " + (.operations | join(","))')"
+expect "app-delivery-task-results refuses double braces in parameters, the output and the exit code" \
+  "^2 .*p.name, has\(p.value\) \? p.value : '', has\(p.default\) \? p.default : '', has\(p.globalName\) \? p.globalName : ''.*object.outputs.result.*object.outputs.exitCode.*$" \
+  "$(policy app-delivery-task-results '(.spec.validations | length | tostring) + " " + ([.spec.validations[] | select(.expression | test("!s.contains\\(\x27\\{\\{\x27\\) && !s.contains\\(\x27\\}\\}\x27\\)")) | .expression] | join(" "))')"
 expect "VM Target steps act as delivery-target" '^app-deploy-eb:deploy app-deploy-eb:verify app-remove-eb:remove app-remove-eb:verify app-deploy-vmss:deploy app-deploy-vmss:verify app-remove-vmss:remove app-remove-vmss:verify$' "$(line all delivery-target)"
 expect "app-deploy-eb verifies the native artifact before bundling" 'artifacts.py download' "$(cat charts/delivery/files/app-deploy-eb.yaml)"
 expect "app-deploy-vmss verifies the native artifact before uploading" 'artifacts.py download' "$(cat charts/delivery/files/app-deploy-vmss.yaml)"

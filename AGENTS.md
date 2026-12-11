@@ -51,6 +51,16 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - `charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml` are static. Argo's `{{...}}` parameters must not
   pass through Helm; cluster values reach the steps through ConfigMap `delivery-settings`, and the shared scripts
   (`render.jq`, `check-resources.sh`, `commit.sh`) through ConfigMap `delivery-scripts`.
+- The Argo controller evaluates double-brace text in the parameter values and the task outputs that it substitutes.
+  Agent Runway sends the parameters that carry user text base64-encoded (`runtime-b64`, `application-b64`,
+  `artifact-b64`, `target-b64`; `resource-sync` `manifest`), and every step decodes them in its script, `target.sh` or
+  `artifacts.py`. The plain `runtime`, `application`, `artifact` and `target` are the form of earlier Agent Runway
+  releases; both forms stay optional until that form goes. `check-application` refuses the outputs that a later task
+  reads (`test`, `kind`, `test-image`, `build-image`) unless they match their pattern, and the `when` expressions
+  compare them unquoted. Admission policies `app-delivery-arguments` (no `{{` in a Workflow argument) and
+  `app-delivery-task-results` (no `{{` or `}}` in a task result) cover `app-delivery`. AppProject `delivery`
+  (argocd-env-addons `charts/argo-cd`) allows them by name. `scripts/workflow_contract.py` checks the decoding and
+  the outputs, and `scripts/test_parameters.py` runs the steps with both forms.
 - Keep the WorkflowTemplate names, parameters, results and DAG task names of the Workflow contract in
   agent-platform `docs/APP_DELIVERY.md#workflow` (`app-build-v2`: `checkout`, `check-application`, `test`, `build`, `build-artifact`, `publish-image`, `publish-artifact`; `app-deploy`:
   `deploy`, `verify`; `app-remove`: `remove`, `verify`; `resource-sync`: `write`). Agent Runway submits them and maps failed tasks to its steps.
