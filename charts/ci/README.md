@@ -78,7 +78,7 @@ main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할
 `runtime` step의 저장소 코드는 privileged dind daemon에 container를 만들 수 있으므로 노드의 root 권한을 얻을 수 있습니다. 그래서 이 step은
 NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-shared`). CI step 중에는 `runtime`만 이 pool의 taint를 허용합니다.
 자격 증명을 가진 step(`publish`, `kubernetes`)과 GitHub Actions runner(`gha-runners`)는 이 노드에서 실행하지 않습니다.
-`scripts/ci_contract.py`가 privileged step만 이 pool에 있는지 확인합니다. 모든 taint를 허용하는 DaemonSet은 이 노드에서도 실행합니다.
+`scripts/ci_contract.py`가 privileged step만 이 pool에 있는지 확인합니다.
 
 노드 root로 얻을 수 있는 것은 다음과 같습니다.
 
@@ -86,17 +86,14 @@ NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-sha
 - executor token `ci-verify.service-account-token`. Argo 4.1.6은 executor token을 Secret에서만 mount하므로 만료되지 않는 token입니다.
   이 token의 권한은 `agent-ci-docker`의 `workflowtaskresults` 생성·수정뿐입니다.
 - 노드 역할(다른 pool의 노드와 같은 역할)
-- 이 노드의 DaemonSet Pod token. eks-demo에서 모든 taint를 허용하는 DaemonSet과 그 token의 권한은 다음과 같습니다(2026-12-11 확인).
-  이 DaemonSet들은 toleration과 affinity로 보아 `ci-docker` 노드에서도 실행됩니다. 확인한 날에는 `ci-docker` 노드가 없어 배치를 직접
-  보지는 못했습니다.
+- 모든 taint를 허용하는 DaemonSet의 Pod token. eks-demo에서는 다음 둘이고, 둘 다 Node를 수정할 수 없습니다(2026-12-11 확인).
   - `addon-alloy/alloy`: 모든 namespace의 Pod 읽기
   - `addon-prometheus/prometheus-node-exporter`: 없음
-  - `kube-system/efs-csi-node`: 모든 Node 읽기와 수정(label·taint 포함), CSINode 읽기
 
-  `efs-csi-node`의 token으로는 이 노드의 taint `opspresso.com/ci-docker`와 NodePool label을 지울 수 있습니다. 노드의 kubelet 자격
-  증명으로는 taint를 바꿀 수 없지만 이 ServiceAccount에는 그런 제한이 없습니다. taint가 지워지면 NodePool을 고정하지 않은 Pod(이
-  template의 `publish`, arm64만 고르는 `checks`와 `kubernetes`, 다른 workload)가 이 노드에 배치될 수 있고, 노드 root는 그 Pod의
-  자격 증명을 읽을 수 있습니다. 이 노드에는 EFS volume이 필요 없습니다.
+이 노드의 taint `opspresso.com/ci-docker`가 지워지면 다른 Pod가 이 노드에 배치될 수 있습니다. kubelet 자격 증명으로는 자기 노드의 taint를
+바꿀 수 없습니다(NodeRestriction). 모든 Node를 수정할 수 있는 `kube-system/efs-csi-node`는 terraform-env-demo `demo/5-eks/30-eks.tf`에 적은
+taint만 허용하므로 `ci-docker`·`gha-runners`·Agent Forge Sandbox pool에서 실행하지 않습니다. 모든 taint를 허용하는 DaemonSet을 새로 들일
+때는 그 token에 Node 수정 권한이 없는지 확인합니다.
 
 ### PR의 Kubernetes 검사
 
