@@ -275,6 +275,8 @@ rules app-delivery-arguments \
   "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, ([p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : ''] + (has(p.enum) ? p.enum : [])) .all(s, !s.contains('{{')))" \
   "Workflows in app-delivery set only workflowTemplateRef and arguments." \
   "object.spec.all(field, field in ['workflowTemplateRef', 'arguments'])" \
+  "Workflows in app-delivery run a WorkflowTemplate of app-delivery, not a ClusterWorkflowTemplate." \
+  "!has(object.spec.workflowTemplateRef) || !has(object.spec.workflowTemplateRef.clusterScope) || !object.spec.workflowTemplateRef.clusterScope" \
   "Workflow parameters in app-delivery give their values, not valueFrom." \
   "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, !has(p.valueFrom))" \
   "Workflows in app-delivery pass no artifacts." \

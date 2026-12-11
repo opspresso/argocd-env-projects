@@ -133,7 +133,7 @@ Argo controller는 parameter 값과 단계 출력을 template에 치환할 때 �
 - `check-application`은 `when` 식과 image 필드에 들어가는 출력(`test`·`kind`·`test-image`·`build-image`)을 검사한 뒤 씁니다. `when` 식은 출력을 따옴표 없이 비교합니다.
 - 모든 단계 출력은 중첩되지 않은 값입니다. 단어, 검사한 이름, image 참조, 호스트 이름 URL, 한 단계 깊이의 JSON입니다. VM Target 단계는 `target.sh`에서 `host`에 DNS 이름 문자만 허용합니다. `scripts/workflow_contract.py`가 출력과 그 출력을 쓰는 줄을 모두 나열해 검사합니다.
 - admission policy 두 개가 `app-delivery` namespace에 남은 경우를 거부합니다.
-  - `app-delivery-arguments`는 Workflow 생성을 검사합니다. `spec`에는 `workflowTemplateRef`와 `arguments`만 둘 수 있습니다. Agent Runway와 CronWorkflow `env-cleanup`이 만드는 형식입니다. parameter는 값을 직접 주고 `valueFrom`을 쓰지 않으며, `arguments.artifacts`는 비어 있어야 합니다. parameter의 이름·값·`default`·`enum`에 `{{`가 있으면 거부합니다. 인코딩 이전 JSON은 `}}`로 끝날 수 있으므로 `}}`만 있는 값은 허용합니다.
+  - `app-delivery-arguments`는 Workflow 생성을 검사합니다. `spec`에는 `workflowTemplateRef`와 `arguments`만 둘 수 있습니다. Agent Runway와 CronWorkflow `env-cleanup`이 만드는 형식입니다. `workflowTemplateRef.clusterScope: true`(ClusterWorkflowTemplate 참조)는 거부합니다. parameter는 값을 직접 주고 `valueFrom`을 쓰지 않으며, `arguments.artifacts`는 비어 있어야 합니다. parameter의 이름·값·`default`·`enum`에 `{{`가 있으면 거부합니다. 인코딩 이전 JSON은 `}}`로 끝날 수 있으므로 `}}`만 있는 값은 허용합니다.
   - `app-delivery-task-results`는 task result 생성·수정을 검사합니다. 출력 parameter·`result`·`exitCode`에 `{{`나 `}}`가 있으면 거부합니다. `when` 식이 비교하는 출력은 정해진 값만 허용합니다. `test`·`live`는 `true`·`false`, `kind`는 `container`·`artifact`입니다. 값이 없는 출력은 단계가 실패해 쓰지 못한 것이므로 허용합니다. 출력 artifact는 허용하지 않습니다.
   - 두 정책은 cluster 범위 객체이므로 argocd-env-addons `charts/argo-cd`의 AppProject `delivery`가 이 이름만 허용합니다.
 
