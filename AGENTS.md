@@ -155,12 +155,18 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   against `tests/ci/verify-workflows.json` with a kubectl stub.
 - Commit status `argo/verify` renders with the release when `githubApp.id` and `githubApp.installationId` are set. EventSource
   `ci-workflows` (`ci-watch`: get, list and watch Workflows in the verify namespaces) and Sensor `ci-status` (`ci-status-sensor`: create
-  Workflows in the release namespace) run in `agent-ci`; every Role in `agent-ci` grants Argo resources only. The Sensor starts Workflow
-  `ci-status` when a verify Workflow is created or its phase changes, and passes only its namespace, name and `sha`, each through an
-  anchored filter. Workflow `ci-status` (account `ci-status`) holds mutex `ci-status-<sha>`. Its `read` container (token from `kube-api`)
-  checks the repository, the namespace, `workflowTemplateRef`, the `sha` argument and the exact `ci.opspresso.com/` labels, and takes the
-  newest verify Workflow of the commit. Its `post` container alone mounts the App key (`secretReaders` of policy `agent-release-pods`) and
-  posts with a one-repository `statuses: write` token that it revokes at the end. `scripts/test.sh` runs both containers with stubs.
+  Workflows in the release namespace) run in `agent-ci`; every Role in `agent-ci` grants Argo resources only. The EventSource has two
+  label-filtered ADD sources per verify namespace (`<namespace>-started` on `ci.opspresso.com/pipeline=verify`, `<namespace>-completed`
+  also on `workflows.argoproj.io/completed=true`, both `afterStart: true`), so each verify Workflow sends one event when it starts and one
+  when it completes, and no UPDATE. The Sensor accepts only the `repo` argument and template of a repository configured for that
+  namespace, starts Workflow `ci-status`, and passes only the namespace, name and `sha`, each through an anchored filter. Workflow
+  `ci-status` (account `ci-status`) holds mutex `ci-status-<sha>` and stays 10 minutes after success, 3 days after failure. Its `read`
+  container (token from `kube-api`) checks the repository, the namespace, the name, `workflowTemplateRef`, the `sha` argument and the
+  exact `ci.opspresso.com/` labels, takes the newest verify Workflow of the commit, and maps its phase to a fixed state and description
+  (never `status.message`); the link uses only the checked namespace and name. Its `post` container alone mounts the App key
+  (`secretReaders` of policy `agent-release-pods`) and posts with a one-repository `statuses: write` token that it revokes at the end.
+  `scripts/test.sh` runs both containers with stubs. No account but `ci-sensor` may create, update or patch a Workflow in a verify
+  namespace, and `ci-sensor` only creates (`scripts/ci_contract.py`).
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

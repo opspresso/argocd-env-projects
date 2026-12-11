@@ -430,8 +430,8 @@ for (ns, name), template in templates.items():
         check(f"{name}: the publish identity serves one template only",
               sum(t.get("serviceAccountName") in publishers for t in spec["templates"]) <= 1 and set(users) <= {"ci-forge-publish", "ci-forge-kube"})
     elif kind == "status":
-        check(f"{name}: kept an hour after success and 7 days after failure",
-              spec["ttlStrategy"] == {"secondsAfterSuccess": 3600, "secondsAfterFailure": 604800})
+        check(f"{name}: kept 10 minutes after success and 3 days (the EventBus stream's maxAge) after failure",
+              spec["ttlStrategy"] == {"secondsAfterSuccess": 600, "secondsAfterFailure": 259200})
         check(f"{name}: labels its pipeline only", metadata == {"labels": {"ci.opspresso.com/pipeline": "status"}})
         check(f"{name}: takes the namespace, name and commit of a verify Workflow",
               spec["arguments"] == {"parameters": [{"name": "namespace"}, {"name": "name"}, {"name": "sha"}]})
@@ -647,9 +647,37 @@ check("the release gate's Role reads Workflows only", all(
 # release namespace. No account here reads Secrets, creates Pods or tokens, or execs: their tokens stay in their Pods.
 check(f"{RELEASE}: Roles grant Argo resources only, so no Pod here reaches another Pod's token",
       all(x["apiGroups"] == ["argoproj.io"] for r in objects("Role", RELEASE) for x in r["rules"]))
+# Repository code runs as the step accounts (ci-verify, the Docker build and publish accounts, ci-release-build) and as
+# the sandboxes of agent-ci-forge. The merge gate, the release gate and Sensor ci-status trust a verify Workflow, so no
+# account but the webhook Sensor's may create, update or patch one, and that account only creates.
+WRITE_VERBS = {"create", "update", "patch", "*"}
+role_rules = {(r["kind"], namespace(r) if r["kind"] == "Role" else None, r["metadata"]["name"]): r.get("rules", [])
+              for r in objects("Role") + objects("ClusterRole")}
+workflow_writers = {}
+for b in objects("RoleBinding") + objects("ClusterRoleBinding"):
+    scope = namespace(b) if b["kind"] == "RoleBinding" else None
+    if scope is not None and scope not in verify_namespaces:
+        continue
+    ref = b["roleRef"]
+    rules = role_rules.get((ref["kind"], scope if ref["kind"] == "Role" else None, ref["name"]))
+    # A ClusterRole that the chart does not define (edit, admin, an aggregate) may grant Workflows: count it as a write.
+    verbs = {"*"} if rules is None else {v for r in rules if set(r.get("apiGroups", [])) & {"argoproj.io", "*"}
+                                         and set(r.get("resources", [])) & {"workflows", "*"} for v in r.get("verbs", [])}
+    for subject in b["subjects"]:
+        if verbs & WRITE_VERBS:
+            key = (subject["kind"], subject.get("namespace", namespace(b)), subject["name"])
+            workflow_writers.setdefault(key, set()).update(verbs & WRITE_VERBS)
+check("no account that runs repository code, and none but the webhook Sensor's ci-sensor, may create, update or patch "
+      "a Workflow in a verify namespace; ci-sensor only creates",
+      workflow_writers == {("ServiceAccount", RELEASE, "ci-sensor"): {"create"}})
 status_sensors = [x for x in objects("Sensor") if x["metadata"]["name"] == STATUS]
 check("commit status runs with the release, from its own Sensor",
       len(status_sensors) == len([t for t in templates if t[1] == STATUS]) <= len(release_namespaces))
+
+
+def quote_meta(text):
+    """Go regexp.QuoteMeta, which Helm's regexQuoteMeta calls."""
+    return re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", text)
 
 
 def roles(name):
@@ -674,37 +702,49 @@ if status_sensors:
               and not any(x["name"] == account for b in objects("RoleBinding") for x in b["subjects"]
                           if b["roleRef"]["name"] != account))
     source = one("EventSource", "ci-workflows")
-    check("ci-workflows: watches the verify Workflows only, as ci-watch, off the CI NodePools",
+    VERIFY_LABEL = {"key": "ci.opspresso.com/pipeline", "operation": "==", "value": "verify"}
+    COMPLETED_LABEL = {"key": "workflows.argoproj.io/completed", "operation": "==", "value": "true"}
+    check("ci-workflows: as ci-watch, off the CI NodePools, sends one ADD when a verify Workflow starts and one when it "
+          "completes, and nothing for a Workflow created before it started",
           sorted(source["spec"]) == ["eventBusName", "resource", "template"]
           and source["spec"]["template"]["serviceAccountName"] == "ci-watch"
           and source["spec"]["template"].get("affinity") == OFF_CI_NODES
-          and source["spec"]["resource"] == {ns: {"namespace": ns, "group": "argoproj.io", "version": "v1alpha1",
-                                                  "resource": "workflows", "eventTypes": ["ADD", "UPDATE"],
-                                                  "filter": {"afterStart": True}} for ns in watched})
+          and source["spec"]["resource"] == {f"{ns}-{event}": {
+              "namespace": ns, "group": "argoproj.io", "version": "v1alpha1", "resource": "workflows", "eventTypes": ["ADD"],
+              "filter": {"afterStart": True, "labels": [VERIFY_LABEL] + ([COMPLETED_LABEL] if event == "completed" else [])}}
+              for ns in watched for event in ("started", "completed")})
     check(f"{STATUS}: the Sensor runs as ci-status-sensor, off the CI NodePools",
           sensor["spec"]["template"]["serviceAccountName"] == "ci-status-sensor"
           and sensor["spec"]["template"].get("affinity") == OFF_CI_NODES)
     dependencies = {d["name"]: d for d in sensor["spec"]["dependencies"]}
     expected = {}
     for i, ns in enumerate(watched):
-        for event, kind in [("created", "ADD"), ("phaseChanged", "UPDATE")]:
-            expected[f"{event}{i}"] = (ns, kind)
-    check(f"{STATUS}: a created and a phase-changed dependency for each verify namespace", sorted(dependencies) == sorted(expected))
-    PHASE = [{"expr": "phase != previous", "fields": [{"name": "phase", "path": "body.status.phase"},
-                                                    {"name": "previous", "path": '[oldBody.status.phase,!"none"].0'}]}]
+        for event in ("started", "completed"):
+            expected[f"{event}{i}"] = (ns, event)
+    check(f"{STATUS}: a started and a completed dependency for each verify namespace", sorted(dependencies) == sorted(expected))
     SHA_PATH = 'body.spec.arguments.parameters.#(name=="sha").value'
-    for dep_name, (ns, kind) in expected.items():
+    REPO_PATH = 'body.spec.arguments.parameters.#(name=="repo").value'
+    # The repositories that ci-status posts for (owner/name=namespace): each has its verify WorkflowTemplate there.
+    listed = [x.split("=") for x in one("ConfigMap", "ci-status-settings", status_ns)["data"]["repositories"].split(" ")]
+    check(f"{STATUS}: each listed repository has its verify WorkflowTemplate in its namespace, and each verify template is listed",
+          sorted((ns, repo.split("/")[1] + "-verify") for repo, ns in listed)
+          == sorted(t for t in templates if pipeline(templates[t]) == "verify"))
+    for dep_name, (ns, event) in expected.items():
         d = dependencies.get(dep_name, {})
-        check(f"{STATUS}/{dep_name}: an {kind} of a verify Workflow in {ns}, with a full commit SHA, and filters that cannot match a brace",
-              d.get("eventSourceName") == "ci-workflows" and d.get("eventName") == ns
+        repos = [repo for repo, n in listed if n == ns]
+        check(f"{STATUS}/{dep_name}: the {event} ADD of a verify Workflow in {ns}, of exactly a repository of that namespace, "
+              "with a full commit SHA, and filters that cannot match a brace",
+              d.get("eventSourceName") == "ci-workflows" and d.get("eventName") == f"{ns}-{event}"
               and d.get("filters", {}).get("data") == [
-                  {"path": "type", "type": "string", "value": [f"^{kind}$"]},
+                  {"path": "type", "type": "string", "value": ["^ADD$"]},
                   {"path": "body.metadata.namespace", "type": "string", "value": [f"^{ns}$"]},
                   {"path": "body.metadata.name", "type": "string", "value": ["^[a-z0-9][a-z0-9-]{0,252}$"]},
-                  {"path": "body.spec.workflowTemplateRef.name", "type": "string", "value": ["^[a-z0-9-]+-verify$"]},
+                  {"path": REPO_PATH, "type": "string", "value": [f"^{quote_meta(r)}$" for r in repos]},
+                  {"path": "body.spec.workflowTemplateRef.name", "type": "string",
+                   "value": [f"^{quote_meta(r.split('/')[1])}-verify$" for r in repos]},
                   {"path": SHA_PATH, "type": "string", "value": ["^[0-9a-f]{40}$"]}]
               and all(brace_free(v) for f in d["filters"]["data"] for v in f["value"])
-              and d["filters"].get("exprs") == (PHASE if kind == "UPDATE" else None))
+              and "exprs" not in d["filters"] and sorted(d["filters"]) == ["data"])
     triggers = sensor["spec"]["triggers"]
     check(f"{STATUS}: each trigger fires on its own dependency",
           sorted(t["template"]["conditions"] for t in triggers) == sorted(expected))

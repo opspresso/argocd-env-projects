@@ -2,11 +2,17 @@
 {{- $ns := .Values.release.namespace }}
 {{- $verify := list .Release.Namespace }}
 {{- if include "ci.docker" . }}{{ $verify = append $verify .Values.docker.namespace }}{{ end }}
+{{- /* The repositories (owner/name) whose verify Workflows run in each namespace. */}}
+{{- $repos := dict }}
+{{- range .Values.repositories }}
+{{- $repoNs := include "ci.repoNamespace" (dict "root" $ "repo" .) }}
+{{- $_ := set $repos $repoNs (append (get $repos $repoNs | default list) (printf "%s/%s" .owner .name)) }}
+{{- end }}
 {{- /*
-Commit status argo/verify for every repository: EventSource ci-workflows watches the verify Workflows, Sensor ci-status
-starts Workflow ci-status (files/ci-status.yaml) in the release namespace when one is created or changes phase, and that
-Workflow re-reads the Workflow and posts its state with a one-repository GitHub App token. Nothing here holds the App
-key: it stays in the release namespace, on nodes where no repository code runs.
+Commit status argo/verify for every repository: EventSource ci-workflows sees each verify Workflow start and complete,
+Sensor ci-status then starts Workflow ci-status (files/ci-status.yaml) in the release namespace, and that Workflow
+re-reads the Workflow and posts its state with a one-repository GitHub App token. Nothing here holds the App key: it
+stays in the release namespace, on nodes where no repository code runs.
 */}}
 # The settings of Workflow ci-status (configMapKeyRef).
 apiVersion: v1
@@ -134,8 +140,16 @@ subjects:
     name: ci-status-sensor
     namespace: {{ .Release.Namespace }}
 ---
-# Each verify Workflow that is created, and each change of its phase. afterStart: a restart sends nothing for the
-# Workflows that already exist. Every UPDATE carries the previous object as oldBody (Argo Events 1.9).
+{{- /*
+Two events for each verify Workflow, and no other. The controller labels a verify Workflow at its first reconcile
+(workflowMetadata: ci.opspresso.com/pipeline=verify) and sets workflows.argoproj.io/completed=true when it ends. Argo
+Events 1.9 makes filter.labels the label selector of the informer's list and watch, so the API server sends an ADD when
+a Workflow starts to match: source <namespace>-started once at the first reconcile, <namespace>-completed once at the
+end (again after a retry ends). An ADD carries the object only, with no oldBody, and no UPDATE goes through the bus.
+afterStart drops an ADD whose Workflow was created before the EventSource started: a restart reposts nothing, and a
+Workflow that runs across a restart gets no new status. Its status stays as it was (pending, or none), so the
+required check stays unmet until someone posts it (charts/ci README, "커밋 상태").
+*/}}
 apiVersion: argoproj.io/v1alpha1
 kind: EventSource
 metadata:
@@ -163,20 +177,31 @@ spec:
           drop: [ALL]
   resource:
     {{- range $verify }}
-    {{ . }}:
-      namespace: {{ . }}
+    {{- if hasKey $repos . }}
+    {{- $namespace := . }}
+    {{- range list "started" "completed" }}
+    {{ $namespace }}-{{ . }}:
+      namespace: {{ $namespace }}
       group: argoproj.io
       version: v1alpha1
       resource: workflows
-      eventTypes: [ADD, UPDATE]
+      eventTypes: [ADD]
       filter:
         afterStart: true
+        labels:
+          - {key: ci.opspresso.com/pipeline, operation: "==", value: verify}
+          {{- if eq . "completed" }}
+          - {key: workflows.argoproj.io/completed, operation: "==", value: "true"}
+          {{- end }}
+    {{- end }}
+    {{- end }}
     {{- end }}
 ---
 {{- /*
 The event is a hint, as the webhook payload is: the Sensor passes the namespace and name of the verify Workflow and the
 commit of its arguments, each through an anchored filter that cannot match a brace, and Workflow ci-status re-reads the
-Workflow and checks that ci-sensor made it.
+Workflow and checks that ci-sensor made it. The repository argument and the template must be exactly one of the
+repositories of that namespace; no label or other text of the Workflow reaches a parameter.
 */}}
 apiVersion: argoproj.io/v1alpha1
 kind: Sensor
@@ -189,35 +214,41 @@ spec:
     {{- include "ci.offCiNodes" . | nindent 4 }}
   # A dependency name is a name in the conditions expression of its trigger: letters and digits only.
   dependencies:
-    {{- range list "created" "phaseChanged" }}
+    {{- range list "started" "completed" }}
     {{- $dependency := . }}
     {{- range $i, $namespace := $verify }}
+    {{- if hasKey $repos $namespace }}
     - name: {{ $dependency }}{{ $i }}
       eventSourceName: ci-workflows
-      eventName: {{ $namespace }}
+      eventName: {{ $namespace }}-{{ $dependency }}
       filters:
         data:
-          - {path: type, type: string, value: [{{ if eq $dependency "created" }}"^ADD$"{{ else }}"^UPDATE$"{{ end }}]}
+          - {path: type, type: string, value: ["^ADD$"]}
           - {path: body.metadata.namespace, type: string, value: [{{ printf "^%s$" $namespace | quote }}]}
           - {path: body.metadata.name, type: string, value: ["^[a-z0-9][a-z0-9-]{0,252}$"]}
-          - {path: body.spec.workflowTemplateRef.name, type: string, value: ["^[a-z0-9-]+-verify$"]}
+          - path: "body.spec.arguments.parameters.#(name==\"repo\").value"
+            type: string
+            value:
+              {{- range get $repos $namespace }}
+              - {{ printf "^%s$" (regexQuoteMeta .) | quote }}
+              {{- end }}
+          - path: body.spec.workflowTemplateRef.name
+            type: string
+            value:
+              {{- range get $repos $namespace }}
+              - {{ printf "^%s-verify$" (regexQuoteMeta (base .)) | quote }}
+              {{- end }}
           - {path: "body.spec.arguments.parameters.#(name==\"sha\").value", type: string, value: ["^[0-9a-f]{40}$"]}
-        {{- if eq $dependency "phaseChanged" }}
-        # The first phase has no previous one: the gjson literal "none" stands in for it.
-        exprs:
-          - expr: phase != previous
-            fields:
-              - {name: phase, path: body.status.phase}
-              - {name: previous, path: '[oldBody.status.phase,!"none"].0'}
-        {{- end }}
+    {{- end }}
     {{- end }}
     {{- end }}
   triggers:
-    {{- range list "created" "phaseChanged" }}
+    {{- range list "started" "completed" }}
     {{- $dependency := . }}
     {{- range $i, $namespace := $verify }}
+    {{- if hasKey $repos $namespace }}
     - template:
-        name: ci-status-{{ $dependency | kebabcase }}-{{ $namespace }}
+        name: ci-status-{{ $dependency }}-{{ $namespace }}
         conditions: {{ $dependency }}{{ $i }}
         k8s:
           operation: create
@@ -247,6 +278,7 @@ spec:
         steps: 3
         duration: 2s
         factor: 2
+    {{- end }}
     {{- end }}
     {{- end }}
 {{- end }}

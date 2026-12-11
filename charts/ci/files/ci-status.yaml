@@ -1,6 +1,8 @@
-# Commit status argo/verify. Sensor ci-status (in agent-ci) creates this Workflow when a verify Workflow is created or
-# changes phase, and passes its namespace, name and commit. The event is a hint: the read container re-reads the verify
-# Workflows of that commit, takes the newest, and the post container reports its current phase on the commit.
+# Commit status argo/verify. Sensor ci-status (in agent-ci) creates this Workflow when a verify Workflow starts and when it
+# completes, and passes its namespace, name and commit. The event is a hint: the read container re-reads the verify
+# Workflows of that commit, takes the newest, and the post container reports its current state on the commit. The
+# description comes from a fixed text for each state and the link from the checked namespace and name: no text that a
+# Workflow step can write reaches GitHub.
 #
 # Credentials: ci-status reads Workflows in the verify namespaces (volume kube-api, read container only) and is the only
 # account that mounts the GitHub App key (post container only; admission policy agent-release-pods). The post container
@@ -29,9 +31,12 @@ spec:
   synchronization:
     mutexes:
       - name: "ci-status-{{workflow.parameters.sha}}"
+  # Two runs a verify Workflow (about 14 a day in December 2026). A run that posted leaves in 10 minutes: the status on
+  # GitHub is its record. A failed run stays 3 days, as long as the events in the EventBus stream, to find a lost status.
+  # At most about 45 runs stay, far below the controller's retentionPolicy (completed 1000, failed 1000).
   ttlStrategy:
-    secondsAfterSuccess: 3600
-    secondsAfterFailure: 604800
+    secondsAfterSuccess: 600
+    secondsAfterFailure: 259200
   podGC:
     strategy: OnPodCompletion
   workflowMetadata:
@@ -96,6 +101,7 @@ spec:
                 | select($listed[$repo] == .metadata.namespace and .metadata.namespace == $namespace)
                 | select(.spec.workflowTemplateRef == {name: ($name + "-verify")})
                 | select($args.sha == $sha)
+                | select(.metadata.name | test("^[a-z0-9][a-z0-9-]{0,252}$"))
                 | select(.metadata.labels // {} | with_entries(select(.key | startswith("ci.opspresso.com/")))
                   == {"ci.opspresso.com/repo": $name, "ci.opspresso.com/pipeline": "verify", "ci.opspresso.com/sha": $sha})'
               jq -e --arg repositories "$REPOSITORIES" --arg namespace "$NAMESPACE" --arg sha "$SHA" "$CHECK" \
@@ -111,7 +117,8 @@ spec:
                     repository: (.spec.arguments.parameters[] | select(.name == \"repo\") | .value),
                     sha: \$sha,
                     state: ({Succeeded: \"success\", Failed: \"failure\", Error: \"error\"}[\$phase] // \"pending\"),
-                    description: (\"Argo verify \" + (if \$phase == \"\" then \"Pending\" else \$phase end)),
+                    description: ({Succeeded: \"Verify passed\", Failed: \"Verify failed\", Error: \"Verify could not finish\"}[\$phase]
+                      // \"Verify has not finished\"),
                     target_url: (if \$url == \"\" then null else \"\(\$url)/workflows/\(.metadata.namespace)/\(.metadata.name)\" end)
                   }" /tmp/workflows.json > /work/status.json || { echo "no verify Workflow of $SHA is listed"; exit 1; }
               jq -c . /work/status.json

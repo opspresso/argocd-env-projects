@@ -686,11 +686,34 @@ contract_refuses "a task result policy that misses patches" "every create and up
 contract_refuses "a status Sensor that runs as ci-sensor" "the Sensor runs as ci-status-sensor" \
   "$(sed 's/serviceAccountName: ci-status-sensor/serviceAccountName: ci-sensor/' <<<"$ci")"
 contract_refuses "a status dependency without its commit filter" "with a full commit SHA" \
-  "$(awk '!done && /path: "body.spec.arguments.parameters.#/ {done = 1; next} 1' <<<"$ci")"
-contract_refuses "a status Sensor that misses the first phase" "with a full commit SHA" \
-  "$(sed 's/path: .\[oldBody.status.phase,!"none"\].0./path: oldBody.status.phase/' <<<"$ci")"
-contract_refuses "a status EventSource that replays old Workflows" "watches the verify Workflows only" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "Sensor" and d["metadata"]["name"] == "ci-status":
+        data = d["spec"]["dependencies"][0]["filters"]["data"]
+        data[:] = [f for f in data if "sha" not in f["path"]]
+print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
+contract_refuses "a status EventSource that replays old Workflows" "sends one ADD when a verify Workflow starts" \
   "$(sed 's/afterStart: true/afterStart: false/' <<<"$ci")"
+contract_refuses "a status EventSource that sends every update" "sends one ADD when a verify Workflow starts" \
+  "$(sed 's/eventTypes: \[ADD\]/eventTypes: [ADD, UPDATE]/' <<<"$ci")"
+contract_refuses "a completed source without the completed label" "sends one ADD when a verify Workflow starts" \
+  "$(sed '/key: workflows.argoproj.io\/completed/d' <<<"$ci")"
+contract_refuses "a status dependency that takes any repository" "of exactly a repository of that namespace" \
+  "$(sed 's|- "^opspresso/agent-forge\$"|- "^opspresso/[a-z-]+$"|' <<<"$ci")"
+contract_refuses "a status dependency that takes any verify template" "of exactly a repository of that namespace" \
+  "$(sed 's|- "^agent-plugins-verify\$"|- "^[a-z0-9-]+-verify$"|' <<<"$ci")"
+contract_refuses "a Sensor account that may patch verify Workflows" "ci-sensor only creates" \
+  "$(sed '/^  name: ci-sensor$/,/^---/s/verbs: \[create\]/verbs: [create, patch]/' <<<"$ci")"
+contract_refuses "a step account bound to ClusterRole edit in a verify namespace" "none but the webhook Sensor's ci-sensor" \
+  "$(printf '%s\n---\n%s\n' "$ci" 'apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ci-verify-edit, namespace: agent-ci}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}
+subjects: [{kind: ServiceAccount, name: ci-verify, namespace: agent-ci}]')"
+contract_refuses "status Workflows kept for a week" "kept 10 minutes after success" \
+  "$(sed 's/secondsAfterSuccess: 600$/secondsAfterSuccess: 3600/' <<<"$ci")"
 contract_refuses "the App key for the build too" "the one ServiceAccount that needs it" \
   "$(sed "s/'release-github-app': \['ci-status'\]/'release-github-app': ['ci-status', 'ci-release-build']/" <<<"$ci")"
 contract_refuses "a watch Role that reads Pods" "ci-watch: get, list, watch on Workflows" \
@@ -912,16 +935,25 @@ status_refuses() { local name=$1; shift; if status_read "$@" > /dev/null || ! gr
 older=$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed)
 newer=$(verify agent-forge-verify-b 2026-01-01T00:05:00Z Running)
 status_expect "ci-status reports the newest verify Workflow of the commit, not the one of the event" \
-  '["pending","Argo verify Running","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-b"]' \
+  '["pending","Verify has not finished","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-b"]' \
   agent-forge-verify-a "$older" "$newer"
 status_expect "ci-status reports a passed verify Workflow as success" \
-  '["success","Argo verify Succeeded","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  '["success","Verify passed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
   agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded)"
 status_expect "ci-status reports a failed verify Workflow as failure" \
-  '["failure","Argo verify Failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  '["failure","Verify failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
   agent-forge-verify-a "$older"
+status_expect "ci-status takes the description from its own text, never from the Workflow's message" \
+  '["failure","Verify failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed '.status.message = "see https://evil.example {{x}}"')"
+status_expect "ci-status links only a Workflow whose name it checked" \
+  '["failure","Verify failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$older" "$(verify agent-forge-verify.b 2026-01-01T00:05:00Z Running)"
+status_expect "ci-status reports an errored verify Workflow as error" \
+  '["error","Verify could not finish","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Error)"
 status_expect "ci-status reports a new verify Workflow as pending" \
-  '["pending","Argo verify Pending","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  '["pending","Verify has not finished","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
   agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z "" 'del(.status.phase)')"
 status_refuses "a Workflow with a label its template does not set" agent-forge-verify-a \
   "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded '.metadata.labels["ci.opspresso.com/repo"] = "agent-plugins"')"
@@ -978,7 +1010,7 @@ status_post() {
   REQUESTS="$status_dir/requests" STATUS_CODE=$1 python3 -I "$status_dir/github.py" > "$status_dir/port" & pid=$!
   until [ -s "$status_dir/port" ]; do sleep 0.1; done
   port=$(cat "$status_dir/port")
-  printf '{"repository":"opspresso/agent-forge","sha":"%s","state":"success","description":"Argo verify Succeeded","target_url":"https://w/x"}' \
+  printf '{"repository":"opspresso/agent-forge","sha":"%s","state":"success","description":"Verify passed","target_url":"https://w/x"}' \
     "$SHA_A" > "$status_dir/status.json"
   sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|; s|/work/status.json|$status_dir/status.json|" \
     <<<"$status_post" > "$status_dir/post.py"
@@ -998,7 +1030,7 @@ if status_post 201; then
     '^\["POST","/app/installations/7654321/access_tokens",\{"repositories":\["agent-forge"\],"permissions":\{"statuses":"write"\}\}\]$' \
     "$(jq -cs '.[0] | [.method, .path, .body]' "$status_dir/requests")"
   expect "ci-status posts argo/verify on the commit with that token" \
-    "^\[\"POST\",\"/repos/opspresso/agent-forge/statuses/$SHA_A\",\"Bearer ghs_stubtoken\",\{\"state\":\"success\",\"context\":\"argo/verify\",\"description\":\"Argo verify Succeeded\",\"target_url\":\"https://w/x\"\}\]$" \
+    "^\[\"POST\",\"/repos/opspresso/agent-forge/statuses/$SHA_A\",\"Bearer ghs_stubtoken\",\{\"state\":\"success\",\"context\":\"argo/verify\",\"description\":\"Verify passed\",\"target_url\":\"https://w/x\"\}\]$" \
     "$(jq -cs '.[1] | [.method, .path, .authorization, .body]' "$status_dir/requests")"
   expect "ci-status revokes the token" '^\["DELETE","/installation/token","Bearer ghs_stubtoken"\]$' \
     "$(jq -cs '.[2] | [.method, .path, .authorization]' "$status_dir/requests")"
