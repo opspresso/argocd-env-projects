@@ -87,12 +87,16 @@ NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-sha
   이 token의 권한은 `agent-ci-docker`의 `workflowtaskresults` 생성·수정뿐입니다.
 - 노드 역할(다른 pool의 노드와 같은 역할)
 - 이 노드의 DaemonSet Pod token. eks-demo에서 모든 taint를 허용하는 DaemonSet과 그 token의 권한은 다음과 같습니다(2026-12-11 확인).
+  이 DaemonSet들은 toleration과 affinity로 보아 `ci-docker` 노드에서도 실행됩니다. 확인한 날에는 `ci-docker` 노드가 없어 배치를 직접
+  보지는 못했습니다.
   - `addon-alloy/alloy`: 모든 namespace의 Pod 읽기
   - `addon-prometheus/prometheus-node-exporter`: 없음
   - `kube-system/efs-csi-node`: 모든 Node 읽기와 수정(label·taint 포함), CSINode 읽기
 
-  `efs-csi-node`의 Node 수정 권한으로 다른 노드의 label과 taint를 바꿀 수 있습니다. 이 노드에는 EFS volume이 필요 없으므로 이
-  DaemonSet을 `ci-docker`에서 빼는 것은 argocd-env-addons에서 따로 다룹니다.
+  `efs-csi-node`의 token으로는 이 노드의 taint `opspresso.com/ci-docker`와 NodePool label을 지울 수 있습니다. 노드의 kubelet 자격
+  증명으로는 taint를 바꿀 수 없지만 이 ServiceAccount에는 그런 제한이 없습니다. taint가 지워지면 NodePool을 고정하지 않은 Pod(이
+  template의 `publish`, arm64만 고르는 `checks`와 `kubernetes`, 다른 workload)가 이 노드에 배치될 수 있고, 노드 root는 그 Pod의
+  자격 증명을 읽을 수 있습니다. 이 노드에는 EFS volume이 필요 없습니다.
 
 ### PR의 Kubernetes 검사
 

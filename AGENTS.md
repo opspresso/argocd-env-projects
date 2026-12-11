@@ -107,7 +107,8 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   without a token, emptyDir volumes only, images from `scratchRegistry` by digest), ServiceAccount tokens (one hour at most) and the
   ResourceQuotas that `ci-forge-kube` creates (`sandbox-count` only). CI cannot write its ResourceQuota `ci-ceiling`.
   Pull requests run the Kubernetes check only when `kubernetesCheck.onPullRequest` is true. `scripts/ci_contract.py` checks these rules, and
-  `scripts/test.sh` changes the render to prove that the contract refuses a break of each.
+  `scripts/test.sh` changes the render to prove that the contract refuses a break of each. `scripts/test.sh` also runs the rendered publish step
+  with a crane stub to prove that it refuses a layer outside the image before the copy.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 
