@@ -723,10 +723,28 @@ contract_refuses "releases that run at the same time" "one release at a time" \
   "$(sed '/^  name: agent-forge-release$/,/^  podGC:/{/^  synchronization:$/,/- name: agent-forge-release$/d;}' <<<"$ci")"
 contract_refuses "a release hint without its full-SHA filter" "hint comes from fields filtered as full SHAs" \
   "$(grep -v 'path: body.after, type: string' <<<"$ci")"
-contract_refuses "the release build with an identity of its own" "only the gate holds an identity" \
+contract_refuses "the release build as the gate's account" "the build as ci-release-build" \
   "$(change_steps 't["name"] == "build"' 't["serviceAccountName"] = "ci-release-gate"')"
-contract_refuses "a release step that reads another step output" "the only step output a step reads" \
+contract_refuses "a release step that reads another step output" "no step reads or declares a step output" \
   "$(change_steps 't["name"] == "build"' 't["container"]["env"].append({"name": "X", "value": "{{tasks.gate.outputs.parameters.version}}"})')"
+contract_refuses "the deploy key in the release build" "with emptyDir and claim volumes only" \
+  "$(change_steps 't["name"] == "build"' 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
+contract_refuses "a Secret in the env of a release step" "no container reads a Secret through env" \
+  "$(change_steps 't["name"] == "gate"' 't["container"]["env"].append({"name": "K", "valueFrom": {"secretKeyRef": {"name": "release-checkout-agent-forge", "key": "key"}}})')"
+contract_refuses "a release gate that may run on a CI node" "keeps off the CI NodePools" \
+  "$(change_steps 't["name"] == "gate"' 't.pop("affinity")')"
+contract_refuses "a RoleBinding for the release build" "no RoleBinding names ci-release-build" \
+  "$(sed '/^  name: ci-executor$/,/^---/s/    name: ci-release$/    name: ci-release-build/' <<<"$ci")"
+contract_refuses "a Role that reads release Secrets" "no Role reads Secrets" \
+  "$(sed '/^  name: ci-executor$/,/^---/s/resources: \[workflowtaskresults\]/resources: [workflowtaskresults, secrets]/' <<<"$ci")"
+contract_refuses "a release Pod policy that only warns" "agent-release-pods: denies, and fails closed" \
+  "$(sed '/^  policyName: agent-release-pods$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
+contract_refuses "a release Pod policy that ignores a toleration of every taint" "tolerates opspresso.com/ci-release or every taint" \
+  "$(sed "s/: (has(t.operator) \&\& t.operator == 'Exists')))/: false))/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits credentials on ci-sandboxes nodes" "excludes ci-release, ci-docker and ci-sandboxes" \
+  "$(sed "s/\['ci-release', 'ci-docker', 'ci-sandboxes'\].all(p, p in e.values)/['ci-release', 'ci-docker'].all(p, p in e.values)/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits ephemeral containers" "ephemeral containers" \
+  "$(sed "/ephemeralcontainers'\"$/d" <<<"$ci")"
 
 # The gate of agent-forge-release on a local repository: kubectl prints $WORKFLOWS, the live verify Workflows of
 # tests/ci/verify-workflows.json with their commit labels set per case. Pod paths move into a temporary directory.
@@ -746,11 +764,12 @@ gate_passed=$(yq '.spec.templates[] | select(.name == "gate") | .container.env[]
 )
 release_commit=$(git -C "$gate_dir/origin" rev-parse main)
 same_tree=$(git -C "$gate_dir/origin" rev-parse refs/pull/1/head)
-# gate <tag> <workflows: "label-sha fixture-name [phase]" ...>: runs the gate, prints the commit it chose. GATE_HINT
+# gate <tag> <workflows: "label-sha fixture-name [phase]" ...>: runs the gate, prints the commit it handed to the build
+# when the handoff source holds that commit's package.json. GATE_HINT
 # replaces the object that the push event reported.
 gate() {
   local tag=$1 run="$gate_dir/run" spec; shift
-  rm -rf "$run"; mkdir -p "$run/work" "$run/tmp"
+  rm -rf "$run"; mkdir -p "$run/work" "$run/tmp" "$run/handoff"
   git clone -q --no-checkout "$gate_dir/origin" "$run/work/src"
   git -C "$run/work/src" update-ref refs/remotes/origin/main "$release_commit"
   git -C "$run/work/src" fetch -q origin refs/pull/1/head
@@ -765,10 +784,11 @@ gate() {
   done
   jq '{items: .}' "$run/items.json" > "$run/workflows.json"
   # A placeholder first: $run itself may be under /tmp.
-  sed -e 's|/work/|@run@/work/|g; s|/tmp/|@run@/tmp/|g' -e "s|@run@|$run|g" <<<"$gate_script" > "$run/gate.sh"
+  sed -e 's|/work/|@run@/work/|g; s|/tmp/|@run@/tmp/|g; s|/handoff/|@run@/handoff/|g' -e "s|@run@|$run|g" <<<"$gate_script" > "$run/gate.sh"
   (cd "$run" && PATH="$gate_dir/bin:$PATH" WORKFLOWS="$run/workflows.json" PASSED=$gate_passed REF="refs/tags/$tag" \
     HINT=${GATE_HINT:-$(git -C "$gate_dir/origin" rev-parse "refs/tags/$tag")} WAIT_SECONDS=1 POLL_SECONDS=1 VERIFY_NAMESPACE=x VERIFY_SELECTOR=x \
-    bash -euo pipefail gate.sh > log 2>&1) && cat "$run/work/commit"
+    bash -euo pipefail gate.sh > log 2>&1) && [ "$(tar -xOf "$run/handoff/source.tar" package.json)" = '{"version": "1.2.3"}' ] \
+    && cat "$run/handoff/commit"
 }
 gate_expect() { local name=$1 want=$2; shift 2; if [ "$(gate "$@")" = "$want" ]; then pass "$name"; else fail "$name ($(cat "$gate_dir/run/log"))"; fi; }
 gate_refuses() { local name=$1 why=$2; shift 2; if gate "$@" > /dev/null || ! grep -q -- "$why" "$gate_dir/run/log"; then

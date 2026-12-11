@@ -134,13 +134,18 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - The agent-forge release runs in `release.namespace` (`agent-release`, Pod Security privileged), and only when `release.registry` is set
   (argocd-env-addons passes it with the AppProject change). Sensor `agent-forge-release` accepts only a new tag `vMAJOR.MINOR.PATCH`
   (`created` true, `deleted` false) and passes `repo`, `ref` and `hint` (a full SHA). `release.mode` is `off` or `dry`: the gate and the
-  build run, and nothing is published. The `build` step runs the tagged commit with a privileged `dind` sidecar only on NodePool
-  `ci-release` (taint `opspresso.com/ci-release`), never on `ci-docker`, and holds no token and no AWS identity. Only the `gate` step
-  holds an identity (`ci-release-gate`, read Workflows in the Docker namespace, from volume `kube-api`). Every step takes the tag from the
-  Workflow parameters; the gate's `commit` output only reaches the build's checkout, which compares it with the tag. The namespace
-  reads its credentials through its own SecretStore `agent-release` (role `agent-release-secrets`, Secrets Manager `/agent-release/*`),
-  never through ClusterSecretStore `secrets-manager`, and no other namespace names that store or those paths. `scripts/ci_contract.py`
-  checks these rules, and `scripts/test.sh` runs the gate script against `tests/ci/verify-workflows.json` with a kubectl stub.
+  build run, and nothing is published. The `gate` step (`ci-release-gate`, read Workflows in the Docker namespace, from volume `kube-api`)
+  checks the tag and the verify evidence and writes the commit's files and SHA to the handoff claim. The `build` step runs that source
+  with a privileged `dind` sidecar only on NodePool `ci-release` (taint `opspresso.com/ci-release`), never on `ci-docker`, as
+  `ci-release-build`, which no RoleBinding names; it has no deploy key, token or AWS identity. No step reads or declares a step output:
+  the build Pod can reach the executor token. Admission policy `agent-release-pods` enforces the placement: a Pod that may run on
+  `ci-release` is credential-free (only `emptyDir`, claim and image volumes and the executor token), every other Pod has the required
+  node affinity `karpenter.sh/nodepool NotIn [ci-release, ci-docker, ci-sandboxes]`, a Secret volume goes only to the account in
+  `secretReaders`, and no Pod reads a Secret through env or a projected volume, is placed by `nodeName`, or gets an ephemeral container.
+  AppProject `ci` must admit that policy by name. The namespace reads its credentials through its own SecretStore `agent-release`
+  (role `agent-release-secrets`, Secrets Manager `/agent-release/*`), never through ClusterSecretStore `secrets-manager`, and no other
+  namespace names that store or those paths. `scripts/ci_contract.py` checks these rules, and `scripts/test.sh` runs the gate script
+  against `tests/ci/verify-workflows.json` with a kubectl stub.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

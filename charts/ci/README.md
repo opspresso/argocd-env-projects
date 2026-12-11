@@ -177,8 +177,10 @@ gate와 build만 실행하고, image를 게시하거나 배포하지 않습니�
 
 | step | 실행하는 코드 | 자격 증명 | 노드 |
 | --- | --- | --- | --- |
-| `gate` | 없음(git, jq, kubectl) | `checkout` init container만 deploy key. 나머지 container는 `ci-release-gate` token(`agent-ci-docker`의 Workflow 읽기만) | 일반 arm64 |
-| `build` | 태그 commit의 Dockerfile(`RUN` 포함) | `checkout` init container만 deploy key. AWS 권한·Kubernetes token 없음 | `ci-release`(taint `opspresso.com/ci-release`) |
+| `gate` | 없음(git, jq, kubectl) | `checkout` init container만 deploy key. 나머지 container는 `ci-release-gate` token(`agent-ci-docker`의 Workflow 읽기만) | CI NodePool이 아닌 arm64 노드 |
+| `build` | 태그 commit의 Dockerfile(`RUN` 포함) | 없음. ServiceAccount `ci-release-build`(Role 없음). deploy key·AWS 권한·Kubernetes token 없음 | `ci-release`(taint `opspresso.com/ci-release`) |
+
+gate는 commit이 통과하면 그 commit의 파일(`git archive`)과 SHA를 handoff claim에 씁니다. build는 GitHub에 접근하지 않고 이 claim에서 소스를 읽습니다.
 
 **gate가 확인하는 것:** 하나라도 맞지 않으면 Workflow가 실패합니다.
 1. 태그가 push 이벤트의 `hint`와 같은 객체를 가리킵니다. 그 사이에 옮긴 태그는 거부합니다.
@@ -189,7 +191,7 @@ gate와 build만 실행하고, image를 게시하거나 배포하지 않습니�
    - 태그 commit의 verify가 아직 없거나 실행 중이면 최대 70분 기다립니다.
    - 태그 commit의 verify가 모두 끝났는데 통과한 것이 없으면 바로 실패합니다. verify Workflow를 `argo retry`로 다시 실행한 뒤 이 Workflow를 다시 실행합니다.
 
-**build:** 두 image를 `linux/arm64`로 build하고 `org.opencontainers.image.revision` label에 commit을 넣습니다.
+**build:** gate가 넘긴 소스로 두 image를 `linux/arm64`로 build하고 `org.opencontainers.image.revision` label에 commit을 넣습니다.
 - application image(`.`)와 full Sandbox image(`sandbox`, `--target full`)를 만듭니다.
 - 공통 서비스 릴리즈(agent-platform `service-release.yml`)와 같은 검사를 실행합니다. 검사는 application의 `process.arch`, 두 image의 revision label, Sandbox의 `node`·`git`·`codex`·`claude`·`opencode` 버전과 `/opt/workspace` 파일입니다.
 - 마지막에 두 image의 작업 디렉터리와 `/opt`의 파일 목록(경로, 권한, 크기) SHA-256을 출력합니다.
@@ -205,14 +207,27 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
 
 **격리:**
 - namespace `agent-release`에서는 PR 코드를 실행하지 않습니다. Workflow는 `ci-sensor`만 만들고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
-- `build`는 privileged dind로 노드 root를 얻을 수 있습니다. 그래서 `ci-release` 노드에는 이 step만 둡니다. PR 코드가 노드 root를 얻을 수 있는 `ci-docker`에서는 release image를 build하지 않습니다.
-- `build`는 executor token(`ci-release`, task result 쓰기)을 노드에서 읽을 수 있습니다. 그래서 모든 step은 태그를 Workflow parameter에서 받습니다. gate의 commit 출력은 build의 checkout이 태그와 비교하는 데만 씁니다.
+- `build`는 privileged dind로 노드 root를 얻을 수 있습니다. 노드 root는 그 노드에 있는 Pod의 volume과 노드 자격 증명을 읽을 수 있습니다.
+  PR 코드가 노드 root를 얻을 수 있는 `ci-docker`에서는 release image를 build하지 않습니다.
+- admission policy `agent-release-pods`가 이 namespace의 Pod를 다음과 같이 제한합니다. k3s v1.37.3에서 Argo v4.1.6이 만든 gate·build Pod가 허용되고, 아래 규칙을 하나씩 어긴 Pod 14개가 거부되는 것을 확인했습니다.
+  - `ci-release`에서 실행될 수 있는 Pod는 taint를 허용하거나, 모든 taint를 허용하거나, 그 pool을 고른 Pod입니다. 이 Pod는 `ci-release-build`로 실행합니다. ServiceAccount token은 없고, volume은 emptyDir·claim·image와 executor token뿐입니다.
+  - 그 밖의 Pod는 required node affinity로 `ci-release`·`ci-docker`·`ci-sandboxes`를 피합니다. 자격 증명을 가진 Pod는 저장소 코드가 실행된 노드에 가지 않습니다.
+  - executor token 외의 Secret volume은 그것이 필요한 ServiceAccount만 mount합니다. 지금은 `release-checkout-agent-forge`를 `ci-release-gate`만 mount합니다.
+  - projected volume과 env로 Secret을 읽지 않습니다. 노드 이름으로 Pod를 배치하지 않고, ephemeral container를 붙이지 않습니다.
+  - 이 namespace의 Role은 Secret을 읽지 않고, ClusterRole을 binding하지 않습니다(`scripts/ci_contract.py`).
+- executor token(`ci-release.service-account-token`)은 Argo 4.1.6이 build Pod의 init·wait container에도 mount합니다. 이 token의 권한은 이 namespace의 WorkflowTaskResult create·patch뿐입니다.
+  - `ci-release` 노드의 root는 이 token으로 어떤 릴리즈 Workflow의 step 결과든 바꿔 보고할 수 있습니다. policy `agent-ci-task-results`는 그 결과의 `{{`·`}}`와 output artifact를 거부합니다.
+  - 그래서 step 출력을 읽는 step은 없습니다. 모든 step은 태그를 Workflow parameter에서 받고, build는 gate가 claim에 쓴 소스와 commit을 씁니다. build는 자기 image를 어차피 제어합니다.
 - 자격 증명은 SecretStore `agent-release`로만 읽습니다. 이 store는 역할 `agent-release-secrets`로 Secrets Manager `/agent-release/*`만 읽습니다.
   ClusterSecretStore `secrets-manager`는 이 namespace를 허용하지 않습니다. 이 경로는 그 store의 `/k8s/*` 밖에 있습니다.
+- **trust의 한계:** 역할 `agent-release-secrets`의 trust는 External Secrets controller의 역할(`pod-role--external-secrets`)입니다. 그래서 trust는 SecretStore를 구분하지 못합니다.
+  controller가 처리하는 어느 namespace의 SecretStore든 이 역할을 지정할 수 있습니다. 이를 막는 것은 다음 두 가지입니다.
+  - SecretStore는 Argo CD만 만듭니다. AppProject `ci`가 SecretStore를 허용하는 namespace는 이 chart의 namespace뿐입니다.
+  - `scripts/ci_contract.py`가 SecretStore를 `agent-release`에만 두는지 검사합니다. 클러스터의 admission policy는 이를 강제하지 않습니다.
 - 이 namespace의 checkout key는 `agent-ci-docker`의 key와 다른 읽기 전용 deploy key입니다(`/agent-release/checkout-agent-forge`).
 
 **배포 조건:** 릴리즈는 `release.registry`가 있을 때만 렌더링됩니다. argocd-env-addons가 AppProject `ci`의 `agent-release` 허용과 함께 이 값을 넘깁니다.
-그 전에는 이 chart가 `agent-release`의 리소스를 만들지 않습니다.
+그 전에는 이 chart가 `agent-release`의 리소스를 만들지 않습니다. AppProject `ci`는 policy `agent-release-pods`도 이름으로 허용해야 합니다. 허용하지 않으면 동기화가 실패합니다.
 dry 실행 전에 terraform-env-opsp `demo/7-eks-shared`(역할 `agent-release-secrets`, NodePool `ci-release`)와 terraform-env-demo `demo/4-role`(External Secrets의 assume 허용)을 apply하고, checkout key를 Secrets Manager에 저장합니다.
 
 **자격 증명 만들기:** 관리자가 `scripts/agent-release-keys.sh <GitHub App .pem>`을 한 번 실행합니다.

@@ -8,8 +8,8 @@
 {{- if not .Values.release.secretsRoleArn }}{{ fail "release.secretsRoleArn is required with release.registry" }}{{ end }}
 # The agent-forge release: Workflows of tagged main commits only (Sensor agent-forge-release), and the release
 # credentials. No pull request code runs here. The build step runs the tagged commit's Dockerfiles with a privileged
-# dind sidecar, on NodePool ci-release, whose taint no other step tolerates; it mounts no Secret outside its checkout
-# init container and no ServiceAccount token. Argo CD keeps the namespace when the chart drops it.
+# dind sidecar on NodePool ci-release and holds no credential; every other Pod keeps off the CI NodePools. Admission
+# policy agent-release-pods below enforces both. Argo CD keeps the namespace when the chart drops it.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -124,6 +124,15 @@ subjects:
     name: ci-release
     namespace: {{ $ns }}
 ---
+# ci-release-build runs the build step, which runs repository code with node root. No RoleBinding names it, and
+# admission policy agent-release-pods admits its Pods without any Secret but the executor token.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-release-build
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
 # ci-release-gate reads the verify Workflows of agent-forge, the release evidence (files/agent-forge-release.yaml,
 # gate). Only the gate step uses it, from its projected volume kube-api; the step runs no repository code.
 apiVersion: v1
@@ -157,7 +166,8 @@ subjects:
     name: ci-release-gate
     namespace: {{ $ns }}
 ---
-# One release at a time (Workflow mutex): gate 0.2 CPU, build 4 CPU / 7Gi (dind included), plus the executors.
+# One release at a time (Workflow mutex): gate 0.2 CPU, build 4 CPU / 7Gi (dind included), plus the executors. The
+# handoff volume is one gp3-ephemeral claim per run.
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -169,7 +179,8 @@ spec:
     requests.cpu: "6"
     requests.memory: 12Gi
     limits.memory: 24Gi
-    persistentvolumeclaims: "0"
+    persistentvolumeclaims: "1"
+    requests.storage: 2Gi
     services.loadbalancers: "0"
     services.nodeports: "0"
 ---
@@ -234,6 +245,98 @@ spec:
         - {protocol: TCP, port: 22}
         - {protocol: TCP, port: 80}
         - {protocol: TCP, port: 443}
+---
+{{- /*
+The placement and credential rules of the Pods in the release namespace. The build Pod runs repository code with a
+privileged Docker daemon and can gain root on its node; node root reads every volume of the Pods on that node and
+their node-scoped credentials. So:
+- A Pod that may run on NodePool ci-release (it tolerates the taint opspresso.com/ci-release, or every taint, or
+  selects the pool) runs as ci-release-build, mounts no ServiceAccount token, and has no Secret but the executor token
+  ci-release.service-account-token (Argo 4.1.6 mounts it as volume exec-sa-token into the init and wait containers). Its
+  volumes are emptyDir, claims and images only.
+- Every other Pod keeps off the CI NodePools (ci-release, ci-docker, ci-sandboxes) by required node affinity, so no Pod
+  with a credential runs on a node where repository code ran.
+- A Secret volume other than the executor token goes only to the ServiceAccount that needs it. No container reads a
+  Secret through env. A Pod is never placed on a node by name, and gets no ephemeral container.
+The executor token's only grant is Role ci-executor: create and patch WorkflowTaskResults in this namespace, which
+policy agent-ci-task-results bounds. With node root on ci-release it can change the reported result of a step of any
+release Workflow; no step here reads another step's output, and the build already controls its own images.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-release-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        resources: [pods, pods/ephemeralcontainers]
+        operations: [CREATE, UPDATE]
+  variables:
+    - name: mayRunOnRelease
+      expression: >-
+        (has(object.spec.tolerations) && object.spec.tolerations.exists(t, has(t.key) ? t.key == 'opspresso.com/ci-release'
+        : (has(t.operator) && t.operator == 'Exists')))
+        || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
+        && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release')
+    - name: offCiNodes
+      expression: >-
+        has(object.spec.affinity) && has(object.spec.affinity.nodeAffinity)
+        && has(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution)
+        && size(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms) > 0
+        && object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms.all(term,
+        has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'NotIn'
+        && has(e.values) && ['ci-release', 'ci-docker', 'ci-sandboxes'].all(p, p in e.values)))
+    - name: executorToken
+      expression: "'ci-release.service-account-token'"
+    # The Secrets of this namespace and the ServiceAccounts that may mount them.
+    - name: secretReaders
+      expression: "{'release-checkout-agent-forge': ['ci-release-gate']}"
+    - name: credentialFree
+      expression: >-
+        has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-build'
+        && has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken
+        && (!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || has(v.persistentVolumeClaim)
+        || has(v.image) || (v.name == 'exec-sa-token' && has(v.secret) && v.secret.secretName == variables.executorToken)))
+  validations:
+    - expression: "!variables.mayRunOnRelease || variables.credentialFree"
+      message: >-
+        A Pod that may run on NodePool ci-release runs as ci-release-build, without a ServiceAccount token, with emptyDir,
+        claim and image volumes and the executor token only.
+    - expression: "variables.credentialFree || variables.offCiNodes"
+      message: Every other Pod here keeps off NodePools ci-release, ci-docker and ci-sandboxes by required node affinity.
+    - expression: >-
+        !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.secret) || v.secret.secretName == variables.executorToken
+        || (v.secret.secretName in variables.secretReaders && has(object.spec.serviceAccountName)
+        && object.spec.serviceAccountName in variables.secretReaders[v.secret.secretName]))
+      message: A Secret volume here is the executor token, or a Secret that the Pod's ServiceAccount needs.
+    - expression: >-
+        !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources)
+        || v.projected.sources.all(x, !has(x.secret)))
+      message: No projected volume here carries a Secret.
+    - expression: >-
+        object.spec.containers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))
+        && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef))))
+        && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.env)
+        || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
+      message: No container here reads a Secret through env.
+    - expression: "request.operation != 'CREATE' || !has(object.spec.nodeName)"
+      message: A Pod here is scheduled, never placed on a node by name.
+    - expression: "!has(request.subResource) || request.subResource != 'ephemeralcontainers'"
+      message: No Pod here gets an ephemeral container.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-release-pods
+spec:
+  policyName: agent-release-pods
+  validationActions: [Deny]
 ---
 {{- /*
 A new release tag of opspresso/agent-forge starts the release. The payload is a hint, as in templates/sensors.yaml:

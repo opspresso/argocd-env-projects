@@ -3,16 +3,19 @@
 # - gate: resolves the tag to a commit on main, checks its package.json version and waits for a passing verify
 #   Workflow of that commit, or of a commit with the same tree, in agent-ci-docker. No repository code. Its checkout
 #   init container mounts the read-only deploy key; its other containers hold the ci-release-gate token (read the
-#   verify Workflows only), from the volume kube-api.
-# - build: builds the application and the full Sandbox image of the tagged commit with a Docker daemon of its own Pod
+#   verify Workflows only), from the volume kube-api. When the commit passes, it writes the commit's files and SHA to
+#   the handoff claim.
+# - build: builds the application and the full Sandbox image of that commit with a Docker daemon of its own Pod
 #   (privileged dind sidecar) and runs the image checks of the shared service release (agent-platform
 #   .github/workflows/service-release.yml). Repository code, every Dockerfile RUN included; it can gain root on its
-#   node, so it runs on NodePool ci-release, which runs no other step. No AWS identity, no Kubernetes token in its
-#   containers. Only its checkout init container mounts the deploy key.
-# Mode dry (charts/ci values release.mode) has these two steps only: nothing is published or deployed. The build prints
-# the values that the dry run compares with the images that GitHub published for the same tag.
-# Parameters reach the steps as env only, never as part of a script. The tag comes from the Workflow parameter in every
-# step; the gate's commit is only compared, because the build step can reach the executor token (templates/release.yaml).
+#   node, so it runs on NodePool ci-release, which no other step may use. It holds no credential: ServiceAccount
+#   ci-release-build has no Role, and no Secret but the executor token reaches the Pod. It reads the source from the
+#   handoff claim, so it needs no deploy key.
+# Admission policy agent-release-pods enforces both placements (templates/release.yaml). Mode dry (charts/ci values
+# release.mode) has these two steps only: nothing is published or deployed. The build prints the values that the dry
+# run compares with the images that GitHub published for the same tag.
+# Parameters reach the steps as env only, never as part of a script. No step reads another step's output: the build
+# Pod can reach the executor token, which may write any task result in this namespace (templates/release.yaml).
 apiVersion: argoproj.io/v1alpha1
 kind: WorkflowTemplate
 metadata:
@@ -52,6 +55,18 @@ spec:
     runAsNonRoot: true
     fsGroup: 65534
     seccompProfile: {type: RuntimeDefault}
+  # gate writes the source here and build reads it. One claim per run, deleted when the Workflow ends.
+  volumeClaimGC:
+    strategy: OnWorkflowCompletion
+  volumeClaimTemplates:
+    - metadata:
+        name: handoff
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3-ephemeral
+        resources:
+          requests:
+            storage: 2Gi
   arguments:
     parameters:
       # owner/name from the webhook payload. The checkout refuses any other repository.
@@ -77,9 +92,6 @@ spec:
           - name: build
             template: build
             depends: gate
-            arguments:
-              parameters:
-                - {name: commit, value: "{{tasks.gate.outputs.parameters.commit}}"}
 
     # The tag must name a commit on main whose package.json version is the tag, and that commit, or one with the same
     # tree, must have a verify Workflow in agent-ci-docker that passed checks, runtime, publish and kubernetes. A
@@ -96,11 +108,13 @@ spec:
       serviceAccountName: ci-release-gate
       nodeSelector:
         kubernetes.io/arch: arm64
-      outputs:
-        parameters:
-          - name: commit
-            valueFrom:
-              path: /work/commit
+      # A Pod with a credential never runs on a node where repository code ran (admission policy agent-release-pods).
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: karpenter.sh/nodepool, operator: NotIn, values: [ci-release, ci-docker, ci-sandboxes]}
       volumes:
         - name: work
           emptyDir: {}
@@ -175,8 +189,8 @@ spec:
               done < /work/candidates
               rm -f "$HOME/key"
           env:
-            - &repository {name: REPOSITORY, value: opspresso/agent-forge}
-            - &repo {name: REPO, value: "{{workflow.parameters.repo}}"}
+            - {name: REPOSITORY, value: opspresso/agent-forge}
+            - {name: REPO, value: "{{workflow.parameters.repo}}"}
             - &ref {name: REF, value: "{{workflow.parameters.ref}}"}
             - &hint {name: HINT, value: "{{workflow.parameters.hint}}"}
             # alpine/git has a passwd entry for nobody (65534), which ssh needs.
@@ -218,7 +232,9 @@ spec:
               jq -r "$PASSED" /tmp/workflows.json > /tmp/passed
               if match=$(grep -m 1 -xF -f /tmp/accepted /tmp/passed); then
                 echo "verify passed for $match"
-                echo "$commit" > /work/commit
+                # The build reads the source of the commit from here, not from GitHub: it holds no deploy key.
+                git archive --format=tar -o /handoff/source.tar "$commit"
+                echo "$commit" > /handoff/commit
                 exit 0
               elif [ $? -ne 1 ]; then
                 exit 1
@@ -244,60 +260,25 @@ spec:
         resources: *listing
         volumeMounts:
           - {name: work, mountPath: /work}
+          - {name: handoff, mountPath: /handoff}
           - *kube-api-mount
 
-    # Build both images of the tagged commit and run the release checks.
+    # Build both images of the gate's commit and run the release checks.
     - name: build
       activeDeadlineSeconds: 3600
       retryStrategy: *reclaimed
-      inputs:
-        parameters:
-          # The gate's commit: the checkout compares the tag with it and builds nothing else.
-          - name: commit
+      # No Role, no token, no deploy key: the only Secret in the Pod is the executor token of its wait container.
+      serviceAccountName: ci-release-build
       metadata:
         annotations:
           # A running build must not be stopped by node consolidation.
           karpenter.sh/do-not-disrupt: "true"
-      # The NodePool of this step only (terraform-env-opsp 7-eks-shared ci-release): a large disk, and a taint that no
-      # other step or workload tolerates. Only DaemonSets that tolerate every taint run there too.
+      # The NodePool of this step only (terraform-env-opsp 7-eks-shared ci-release): a large disk, and a taint that only
+      # this step tolerates. Only DaemonSets that tolerate every taint run there too.
       nodeSelector:
         karpenter.sh/nodepool: ci-release
       tolerations:
         - {key: opspresso.com/ci-release, operator: Equal, value: "true", effect: NoSchedule}
-      initContainers:
-        - name: checkout
-          image: *git
-          command: [sh, -euc]
-          args:
-            - |
-              if [ "$REPO" != "$REPOSITORY" ]; then echo "repo '$REPO' is not $REPOSITORY"; exit 1; fi
-              printf '%s\n' "$REF" | grep -Eqx 'refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' || { echo "ref is not a release tag"; exit 1; }
-              case "$GATE_COMMIT" in *[!0-9a-f]*) echo "the gate's commit is not a commit SHA"; exit 1 ;; esac
-              if [ "${#GATE_COMMIT}" -ne 40 ]; then echo "the gate's commit is not a full commit SHA"; exit 1; fi
-              (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
-              if [ -n "$(tail -c 1 "$HOME/key")" ]; then echo >> "$HOME/key"; fi
-              export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
-              git init -q /work/src
-              git -C /work/src remote add origin "git@github.com:${REPOSITORY}.git"
-              git -C /work/src fetch -q --no-tags --depth 1 origin "+$REF:$REF"
-              rm -f "$HOME/key"
-              commit=$(git -C /work/src rev-parse --verify "$REF^{commit}")
-              [ "$commit" = "$GATE_COMMIT" ] || { echo "$REF is $commit now, not $GATE_COMMIT that the gate checked"; exit 1; }
-              git -C /work/src checkout -q --detach "$commit"
-              echo "$commit" > /work/commit
-              echo "Checked out $REPOSITORY $REF at $commit"
-          env:
-            - *repository
-            - *repo
-            - *ref
-            - {name: GATE_COMMIT, value: "{{inputs.parameters.commit}}"}
-            - {name: HOME, value: /tmp}
-          securityContext: *unprivileged
-          resources: *small
-          volumeMounts:
-            - {name: work, mountPath: /work}
-            - {name: checkout-key, mountPath: /var/run/ci/checkout-key, readOnly: true}
-            - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
       # The Docker daemon of this Pod only: its images, containers and data end with the Pod.
       sidecars:
         - name: dind
@@ -330,9 +311,14 @@ spec:
         command: [sh, -euc]
         args:
           - |
-            mkdir -p "$HOME"
+            mkdir -p "$HOME" /work/src
+            # The gate wrote the commit and its files only after the commit passed.
+            commit=$(cat /handoff/commit)
+            case "$commit" in *[!0-9a-f]*) echo "the handoff commit is not a commit SHA"; exit 1 ;; esac
+            if [ "${#commit}" -ne 40 ]; then echo "the handoff commit is not a full commit SHA"; exit 1; fi
+            tar -xf /handoff/source.tar -C /work/src
             cd /work/src
-            commit=$(cat /work/commit)
+            echo "Building opspresso/agent-forge $REF at $commit"
             for attempt in $(seq 60); do
               if docker info > /dev/null 2>&1; then break; fi
               if [ "$attempt" -eq 60 ]; then echo "the Docker daemon did not start"; exit 1; fi
@@ -368,6 +354,7 @@ spec:
               echo "$image $(docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -c "$FILE_LIST")"
             done
         env:
+          - *ref
           - {name: HOME, value: /work/home}
           - {name: DOCKER_HOST, value: unix:///var/run/dind/docker.sock}
           - {name: APP_IMAGE, value: agent-forge:release}
@@ -382,3 +369,4 @@ spec:
         volumeMounts:
           - {name: work, mountPath: /work}
           - {name: dind-sock, mountPath: /var/run/dind}
+          - {name: handoff, mountPath: /handoff, readOnly: true}
