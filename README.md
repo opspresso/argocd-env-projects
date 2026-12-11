@@ -51,7 +51,7 @@ flowchart LR
 | WorkflowTemplate | 단계 | ServiceAccount | 하는 일 |
 | --- | --- | --- | --- |
 | `app-build-v2` | `checkout` | `delivery-source` | 그 commit의 소스 아카이브(`source`, S3)를 풀고 commit SHA(`revision`)를 기록한다. Agent Runway가 한 사용자의 Git 권한으로 저장소를 읽어 올린 것이며, 이 단계와 클러스터는 Git 자격 증명을 갖지 않는다. 소스에는 `.git`이 없다 |
-| `app-build-v2` | `check-application` | `delivery-runner` | `application.yaml`이 Agent Runway에 적용한 파일과 같은지 SHA-256으로 확인한다. 다르면 exit code 3, 파일이 없으면 exit code 4다 |
+| `app-build-v2` | `check-application` | `delivery-runner` | `application.yaml`이 Agent Runway에 적용한 파일과 같은지 SHA-256으로 확인한다. 다르면 exit code 3, 파일이 없으면 exit code 4다. 다음 단계가 쓰는 `runtime.test.image`·`runtime.build.image`가 image 참조 형식이 아니거나 `runtime.build.kind`가 `container`·`artifact`가 아니면 실패한다 |
 | `app-build-v2` | `test` | `delivery-runner` | `runtime.test.image`에서 `runtime.test.command`를 실행한다. 없으면 건너뛴다 |
 | `app-build-v2` | `build` | `delivery-runner` | 요청한 architecture의 노드에서 kaniko `--no-push`로 컨테이너 tar를 만든다. 게시 자격 증명과 AWS identity가 없다 |
 | `app-build-v2` | `build-artifact` | `delivery-runner` | 선언한 builder image와 command로 JAR/WAR를 만든다. 게시 자격 증명이 없다 |
@@ -123,6 +123,15 @@ kaniko는 Dockerfile의 `RUN`을 같은 컨테이너에서 실행하므로 빌�
 
 `test`·`build`는 앱 코드를 실행합니다. 이 Pod는 Git 자격 증명·AWS·Kubernetes 권한을 받지 않고, NetworkPolicy
 `delivery-runner`로 DNS와 공인 인터넷에만 연결합니다.
+
+### 사용자 텍스트가 담긴 parameter
+
+Argo controller는 parameter 값과 단계 출력을 template에 치환할 때 그 안의 이중 중괄호(`{{...}}`)를 다시 평가합니다. 식(`{{=...}}`) 하나가 controller를 멈추면 클러스터의 모든 Workflow가 멈춥니다. 그래서 사용자 텍스트가 담긴 parameter는 다음 규칙을 따릅니다.
+
+- Agent Runway는 `runtime`·`application`·`artifact`·`target` JSON을 base64로 인코딩해 `runtime-b64`·`application-b64`·`artifact-b64`·`target-b64`로 보냅니다. 단계는 스크립트 안에서 디코딩하므로 명령의 `{{.Id}}` 같은 중괄호가 그대로 남습니다. 대상 단계는 `check-application`, `app-deploy`의 `deploy`·`verify`, `publish-artifact`(`artifacts.py`), VM Target 단계(`target.sh`)입니다. `resource-sync`의 `manifest`는 처음부터 base64입니다.
+- 인코딩하지 않은 `runtime`·`application`·`artifact`·`target`은 인코딩 이전 Agent Runway release가 보내는 형식입니다. 두 형식 모두 선택 parameter이고, 인코딩한 값이 있으면 그 값을 씁니다. 인코딩 이전 release가 더 이상 Workflow를 보내지 않으면 지웁니다.
+- `check-application`은 `when` 식과 image 필드에 들어가는 출력(`test`·`kind`·`test-image`·`build-image`)을 검사한 뒤 씁니다. `when` 식은 출력을 따옴표 없이 비교합니다.
+- admission policy 두 개가 `app-delivery` namespace에 남은 경우를 거부합니다. `app-delivery-arguments`는 이름·값·`default`·`enum`에 `{{`가 있는 Workflow 생성을 거부합니다. 인코딩 이전 JSON은 `}}`로 끝날 수 있으므로 `}}`만 있는 값은 허용합니다. `app-delivery-task-results`는 출력 parameter·`result`·`exitCode`에 `{{`나 `}}`가 있는 task result 생성·수정을 거부합니다. 두 정책은 cluster 범위 객체이므로 argocd-env-addons `charts/argo-cd`의 AppProject `delivery`가 이 이름만 허용합니다.
 
 ## 앱 주소
 

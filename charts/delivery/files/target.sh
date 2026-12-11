@@ -6,6 +6,14 @@
 # A Target in another AWS account has externalId (agent-platform docs/APP_DELIVERY.md, 외부 계정), which that account's trust
 # policy requires.
 
+# Agent Runway sends the parameters that carry user text (an install script, Variables) base64-encoded: target-b64,
+# application-b64 and artifact-b64, which the steps pass as TARGET_B64, APPLICATION_B64 and ARTIFACT_B64. The Argo
+# controller evaluates double-brace text in the parameter values it substitutes, and base64 has none. Decode them
+# before any check. TARGET, APPLICATION and ARTIFACT hold the plain parameters of the releases before the encoded form.
+if [ -n "${TARGET_B64:-}" ]; then TARGET=$(printf '%s' "$TARGET_B64" | base64 -d); export TARGET; fi
+if [ -n "${APPLICATION_B64:-}" ]; then APPLICATION=$(printf '%s' "$APPLICATION_B64" | base64 -d); export APPLICATION; fi
+if [ -n "${ARTIFACT_B64:-}" ]; then ARTIFACT=$(printf '%s' "$ARTIFACT_B64" | base64 -d); export ARTIFACT; fi
+
 printf '%s' "$PROJECT" | grep -qE '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' || { echo "Invalid project $PROJECT"; exit 1; }
 printf '%s' "$ENVIRONMENT" | grep -qE '^[a-z][a-z0-9]{1,11}$' || { echo "Invalid environment $ENVIRONMENT"; exit 1; }
 printf '%s' "$TARGET" | jq -e --arg kind "$TARGET_KIND" '.kind == $kind' >/dev/null \

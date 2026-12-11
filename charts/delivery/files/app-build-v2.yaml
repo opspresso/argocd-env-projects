@@ -28,8 +28,14 @@ spec:
       - name: source
       - name: revision
       - name: applicationSha256
-      # The runtime section of the applied declaration, with defaults filled in (JSON).
+      # The runtime section of the applied declaration, with defaults filled in: JSON, base64-encoded (runtime-b64). A
+      # build or test command may hold braces, and the controller evaluates double-brace text in the parameter values it
+      # substitutes; base64 has none. `runtime` is the plain JSON of the Agent Runway releases before the encoded form.
+      # Remove it when no such release submits builds.
       - name: runtime
+        value: ""
+      - name: runtime-b64
+        value: ""
       # Exactly one linux/amd64 or linux/arm64 platform. Tests and builds run natively on that architecture.
       - name: platforms
         value: '["linux/arm64"]'
@@ -55,6 +61,9 @@ spec:
     - name: release
       # One Pod at a time: every step mounts the same ReadWriteOnce work volume.
       parallelism: 1
+      # check-application writes the outputs that these tasks read: test (true or false), kind (container or artifact)
+      # and empty or image references. The controller substitutes them and evaluates double-brace text there, so the
+      # step refuses any other value, and the `when` expressions compare them unquoted.
       dag:
         tasks:
           - name: checkout
@@ -65,7 +74,7 @@ spec:
           - name: test
             template: test
             depends: check-application
-            when: "'{{tasks.check-application.outputs.parameters.test-image}}' != ''"
+            when: "{{tasks.check-application.outputs.parameters.test}} == true"
             arguments:
               parameters:
                 - name: image
@@ -75,7 +84,7 @@ spec:
           - name: build
             template: build
             depends: check-application && (test.Succeeded || test.Skipped)
-            when: "'{{tasks.check-application.outputs.parameters.kind}}' == 'container'"
+            when: "{{tasks.check-application.outputs.parameters.kind}} == container"
             arguments:
               parameters:
                 - name: arch
@@ -83,7 +92,7 @@ spec:
           - name: build-artifact
             template: build-artifact
             depends: check-application && (test.Succeeded || test.Skipped)
-            when: "'{{tasks.check-application.outputs.parameters.kind}}' == 'artifact'"
+            when: "{{tasks.check-application.outputs.parameters.kind}} == artifact"
             arguments:
               parameters:
                 - name: arch
@@ -182,8 +191,13 @@ spec:
               # Agent Runway reports application_changed for this exit code only (agent-runway APPLICATION_CHANGED_EXIT_CODE).
               exit 3
             fi
+            # Agent Runway sends the runtime base64-encoded (runtime-b64); RUNTIME holds the plain JSON of earlier releases.
+            if [ -n "$RUNTIME_B64" ]; then RUNTIME=$(printf '%s' "$RUNTIME_B64" | base64 -d); fi
             printf '%s' "$RUNTIME" > /work/runtime.json
-            jq -r '.test.image // ""' /work/runtime.json > /work/test-image
+            # The image references of agent-runway IMAGE_REFERENCE: no brace, quote, space or line break.
+            image_ref='\A(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?\z'
+            jq -r --arg pattern "$image_ref" '.test.image // "" | if . == "" or (length <= 255 and test($pattern)) then . else error("test.image is not an image reference") end' /work/runtime.json > /work/test-image
+            jq -r 'if (.test.image // "") == "" then "false" else "true" end' /work/runtime.json > /work/test
             jq -r '.test.command // ""' /work/runtime.json > /work/test.sh
             jq -r '.build.context // "."' /work/runtime.json > /work/context
             jq -r '.build.dockerfile // "Dockerfile"' /work/runtime.json > /work/dockerfile
@@ -192,14 +206,15 @@ spec:
             done
             echo "application.yaml matches the applied declaration"
 
-            jq -r '.build.kind // "container"' /work/runtime.json > /work/kind
-            jq -r '.build.image // ""' /work/runtime.json > /work/build-image
+            jq -r '.build.kind // "container" | if . == "container" or . == "artifact" then . else error("build.kind must be container or artifact") end' /work/runtime.json > /work/kind
+            jq -r --arg pattern "$image_ref" '.build.image // "" | if . == "" or (length <= 255 and test($pattern)) then . else error("build.image is not an image reference") end' /work/runtime.json > /work/build-image
             jq -r '.build.command // ""' /work/runtime.json > /work/build.sh
             arch=$(printf '%s' "$PLATFORMS" | jq -er 'if length == 1 and (.[0] == "linux/amd64" or .[0] == "linux/arm64") then .[0] | split("/")[1] else error("one architecture required") end')
             printf '%s' "$arch" > /work/arch
         env:
           - {name: APPLICATION_SHA256, value: "{{workflow.parameters.applicationSha256}}"}
           - {name: RUNTIME, value: "{{workflow.parameters.runtime}}"}
+          - {name: RUNTIME_B64, value: "{{workflow.parameters.runtime-b64}}"}
           - name: PLATFORMS
             value: '{{workflow.parameters.platforms}}'
         securityContext: *unprivileged
@@ -211,6 +226,9 @@ spec:
           - name: test-image
             valueFrom:
               path: /work/test-image
+          - name: test
+            valueFrom:
+              path: /work/test
 
     # Runs the app's own test command. The Pod has no credential and reaches only DNS and the public internet.
           - name: kind
@@ -416,8 +434,6 @@ spec:
             value: '{{workflow.parameters.pipeline}}'
           - name: RELEASE
             value: '{{workflow.parameters.release}}'
-          - name: RUNTIME
-            value: '{{workflow.parameters.runtime}}'
           - name: NEXUS_USERNAME
             value: runway-publisher
           - name: NEXUS_PASSWORD
@@ -491,6 +507,8 @@ spec:
             value: '{{workflow.parameters.release}}'
           - name: RUNTIME
             value: '{{workflow.parameters.runtime}}'
+          - name: RUNTIME_B64
+            value: '{{workflow.parameters.runtime-b64}}'
           - name: NEXUS_USERNAME
             value: runway-publisher
           - name: NEXUS_PASSWORD

@@ -134,11 +134,19 @@ def download(artifact, base_url, project, username, password, destination):
         raise ValueError("artifact does not match its recorded SHA-256 and size")
 
 
+def parameter(name):
+    """The Workflow parameter in the environment variable `name`. Agent Runway sends a parameter that carries user text
+    base64-encoded in `<name>_B64`, because the Argo controller evaluates double-brace text in the parameter values it
+    substitutes; `name` holds the plain value of the releases before the encoded form."""
+    encoded = os.environ.get(f"{name}_B64", "")
+    return base64.b64decode(encoded, validate=True).decode() if encoded else os.environ[name]
+
+
 if __name__ == "__main__" and sys.argv[1:] == ["download"]:
-    download(json.loads(os.environ["ARTIFACT"]), os.environ["ARTIFACT_REPOSITORY"], os.environ["PROJECT"],
+    download(json.loads(parameter("ARTIFACT")), os.environ["ARTIFACT_REPOSITORY"], os.environ["PROJECT"],
              os.environ["NEXUS_USERNAME"], os.environ["NEXUS_PASSWORD"], "/tmp/application-artifact")
 elif __name__ == "__main__":
-    artifact = publish("/work/src", json.loads(os.environ["RUNTIME"])["build"], os.environ["ARTIFACT_REPOSITORY"],
+    artifact = publish("/work/src", json.loads(parameter("RUNTIME"))["build"], os.environ["ARTIFACT_REPOSITORY"],
                        os.environ["PROJECT"], os.environ["PIPELINE"], os.environ["RELEASE"],
                        os.environ["NEXUS_USERNAME"], os.environ["NEXUS_PASSWORD"])
     Path("/tmp/artifact.json").write_text(json.dumps(artifact))

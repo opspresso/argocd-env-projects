@@ -33,8 +33,14 @@ spec:
       - name: environment
       # The Release image: <registry>/<project>@sha256:<digest>.
       - name: image
-      # The declaration of this environment with defaults filled in (JSON {runtime, environment}).
+      # The declaration of this environment with defaults filled in: JSON {runtime, environment, config}, base64-encoded
+      # (application-b64). Variables may hold braces, and the controller evaluates double-brace text in the parameter
+      # values it substitutes; base64 has none. `application` is the plain JSON of the Agent Runway releases before the
+      # encoded form. Remove it when no such release submits deployments.
       - name: application
+        value: ""
+      - name: application-b64
+        value: ""
       - name: host
   templates:
     - name: deployment
@@ -62,6 +68,8 @@ spec:
           command: [sh, -euc]
           args:
             - |
+              # Agent Runway sends the declaration base64-encoded (application-b64); APPLICATION holds the plain JSON of earlier releases.
+              if [ -n "$APPLICATION_B64" ]; then APPLICATION=$(printf '%s' "$APPLICATION_B64" | base64 -d); fi
               # The parameters name a path in the GitOps repository and the image to run: refuse anything else.
               printf '%s' "$PROJECT" | grep -qE '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' || { echo "Invalid project $PROJECT"; exit 1; }
               printf '%s' "$ENVIRONMENT" | grep -qE '^[a-z][a-z0-9]{1,11}$' || { echo "Invalid environment $ENVIRONMENT"; exit 1; }
@@ -79,6 +87,7 @@ spec:
             - {name: DEPLOYMENT, value: "{{workflow.parameters.deployment}}"}
             - {name: IMAGE, value: "{{workflow.parameters.image}}"}
             - {name: APPLICATION, value: "{{workflow.parameters.application}}"}
+            - {name: APPLICATION_B64, value: "{{workflow.parameters.application-b64}}"}
             - {name: HOST, value: "{{workflow.parameters.host}}"}
             - {name: HOME, value: /tmp}
           envFrom:
@@ -147,6 +156,8 @@ spec:
         args:
           - |
             . /etc/delivery-scripts/http-health.sh
+            # Agent Runway sends the declaration base64-encoded (application-b64); APPLICATION holds the plain JSON of earlier releases.
+            if [ -n "$APPLICATION_B64" ]; then APPLICATION=$(printf '%s' "$APPLICATION_B64" | base64 -d); fi
             namespace="app-${PROJECT}-${ENVIRONMENT}"
             health=$(printf '%s' "$APPLICATION" | jq -r '.runtime.health // "/health"')
             digest="${IMAGE#*@}"
@@ -197,6 +208,7 @@ spec:
           - {name: PROJECT, value: "{{workflow.parameters.project}}"}
           - {name: ENVIRONMENT, value: "{{workflow.parameters.environment}}"}
           - {name: APPLICATION, value: "{{workflow.parameters.application}}"}
+          - {name: APPLICATION_B64, value: "{{workflow.parameters.application-b64}}"}
           - {name: IMAGE, value: "{{workflow.parameters.image}}"}
           - {name: HOST, value: "{{workflow.parameters.host}}"}
           - {name: DEPLOYMENT, value: "{{workflow.parameters.deployment}}"}
