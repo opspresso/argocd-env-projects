@@ -1,10 +1,10 @@
-# Written by the app-deploy workflow for Deployment f63b4286-f921-484c-921b-527f2331d4a6. Do not edit.
-deployment: f63b4286-f921-484c-921b-527f2331d4a6
+# Written by the app-deploy workflow for Deployment 9e5f475f-f17b-439f-8168-27d4b4c2196a. Do not edit.
+deployment: 9e5f475f-f17b-439f-8168-27d4b4c2196a
 app:
   controller:
     enabled: true
   image:
-    reference: nexus.demo.opsp.dev/runway-images/hello-world@sha256:fff7428a7ef954152d7f51f84738f3a764e02a3e09f5ab1befbf82b4255eac41
+    reference: nexus.demo.opsp.dev/runway-images/hello-world@sha256:57fa4a24ea55c7eb9fd0ec96534299af81d5c5de8ff37d3c88f149df6782fb1b
   imagePullSecrets:
     - name: nexus-reader
   raw:
@@ -73,11 +73,11 @@ app:
       memory: 256Mi
   externalSecrets:
     annotations:
-      force-sync: f63b4286-f921-484c-921b-527f2331d4a6
+      force-sync: 9e5f475f-f17b-439f-8168-27d4b4c2196a
   configmap:
     enabled: false
   podAnnotations:
-    agentops.clush.net/deployment: f63b4286-f921-484c-921b-527f2331d4a6
+    agentops.clush.net/deployment: 9e5f475f-f17b-439f-8168-27d4b4c2196a
   nodeSelector:
     kubernetes.io/arch: arm64
   resourceQuota:
