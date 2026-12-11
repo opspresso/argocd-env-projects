@@ -82,9 +82,18 @@ spec:
               # The host is the Project's own: <project>.<domain> or <project>-<environment>.<domain>. The guard of
               # charts/app checks the domain.
               printf '%s' "$HOST" | grep -qE "^${PROJECT}(-${ENVIRONMENT})?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$" || { echo "Host $HOST is not a host of ${PROJECT} in ${ENVIRONMENT}"; exit 1; }
-              { echo "# Written by the app-deploy workflow for Deployment ${DEPLOYMENT}. Do not edit."
-                jq -n --argjson application "$APPLICATION" --arg deployment "$DEPLOYMENT" --arg image "$IMAGE" --arg host "$HOST" \
-                  -f /etc/delivery-scripts/render.jq | yq -p json -o yaml; } > /work/app.yaml
+              # Each command stops the step when it fails, and app.yaml appears only after every check succeeded. In a
+              # pipeline sh keeps only the last command's status: `jq | yq` turned a render.jq error into an app.yaml with
+              # only the header, and Argo CD would prune the workload.
+              jq -n --argjson application "$APPLICATION" --arg deployment "$DEPLOYMENT" --arg image "$IMAGE" --arg host "$HOST" \
+                -f /etc/delivery-scripts/render.jq > /work/values.json
+              yq -p json -o yaml /work/values.json > /work/values.yaml
+              { echo "# Written by the app-deploy workflow for Deployment ${DEPLOYMENT}. Do not edit."; cat /work/values.yaml; } > /work/app.yaml.new
+              # The file that deploy commits declares the workload: without it charts/app renders only the tenant objects.
+              # commit.sh checks only that the file has a declaration, and `{}` or `null` is one.
+              yq -e '(.app.controller.enabled | tag) == "!!bool" and .app.controller.enabled == true and (.app.image.reference | tag) == "!!str" and (.app.image.reference | length) > 0' \
+                /work/app.yaml.new >/dev/null || { echo "The rendered app.yaml declares no workload with an image"; exit 1; }
+              mv /work/app.yaml.new /work/app.yaml
           env:
             - {name: PROJECT, value: "{{workflow.parameters.project}}"}
             - {name: ENVIRONMENT, value: "{{workflow.parameters.environment}}"}

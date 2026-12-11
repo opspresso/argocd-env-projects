@@ -44,7 +44,10 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - Without `app.yaml` the chart renders only the tenant objects (no Deployment, Service or HTTPRoute), so
   `resources.yaml` can use Secret `app-env` before the first deployment. `render.jq` turns the workload on.
 - `charts/delivery/files/render.jq` is the only mapping from Agent Runway's declaration to `app` chart values; the deploy step
-  and `scripts/test.sh` both use it.
+  and `scripts/test.sh` both use it. An `app.yaml` without the workload values makes Argo CD prune the workload, so the
+  `render` init container writes `app.yaml` only after `render.jq` and `yq` succeed (no pipeline) and the file has
+  `app.controller.enabled: true` and a non-empty `app.image.reference`. `commit.sh` refuses a file `SOURCE` that is
+  missing, empty or only comments. `scripts/test_deploy_render.py` checks all three.
 - `render.jq` maps `environment.architecture` (`amd64` or `arm64`, the Release image's architecture) to `nodeSelector`
   `kubernetes.io/arch`; `amd64` also tolerates the amd64 NodePool taint `agentops.clush.net/arch=amd64:NoSchedule`. Another value
   fails the deploy step. Without the value the Pods have no scheduling constraint.
