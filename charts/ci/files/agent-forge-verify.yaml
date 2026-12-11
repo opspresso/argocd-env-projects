@@ -415,12 +415,17 @@ spec:
             done
             crane push "$archive" "$staged"
             digest=$(crane digest "$staged")
-            crane manifest "$staged" > /tmp/manifest.json
-            # crane wrote this manifest, so its keys are exact. docker save layers have these media types only.
-            if grep -q '"urls"' /tmp/manifest.json || grep -o '"mediaType":"[^"]*"' /tmp/manifest.json | grep -vqxF \
+            # The check and the copy name the image by digest, so both read the same manifest.
+            checked="127.0.0.1:5000/image@$digest"
+            crane manifest "$checked" > /tmp/manifest.json
+            # crane wrote this manifest, so its keys are exact and in a fixed order: a docker v2 manifest, then a config
+            # and at least one layer, all with the media types of a docker save archive, and no urls.
+            grep -o '"mediaType":"[^"]*"' /tmp/manifest.json > /tmp/media-types || [ $? -eq 1 ]
+            if ! grep -q '^{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json",' /tmp/manifest.json \
+              || [ "$(wc -l < /tmp/media-types)" -lt 3 ] || grep -q '"urls"' /tmp/manifest.json || grep -vqxF \
               -e '"mediaType":"application/vnd.docker.distribution.manifest.v2+json"' \
               -e '"mediaType":"application/vnd.docker.container.image.v1+json"' \
-              -e '"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip"'; then
+              -e '"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip"' /tmp/media-types; then
               echo "the image has a layer that is not in the image itself"; cat /tmp/manifest.json; exit 1
             fi
             # The tag is immutable; a retried step finds its own image.
@@ -428,7 +433,7 @@ spec:
               [ "$existing" = "$digest" ] || { echo "$image holds another image"; exit 1; }
             else
               grep -Eq 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found' /tmp/registry-error || { cat /tmp/registry-error >&2; exit 1; }
-              crane copy "$staged" "$image"
+              crane copy "$checked" "$image"
             fi
             actual=$(crane digest "$image")
             [ "$actual" = "$digest" ] || { echo "pushed digest $actual differs from the checked image $digest"; exit 1; }

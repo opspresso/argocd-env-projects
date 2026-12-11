@@ -97,12 +97,15 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   repository fixed in the template.
 - A repository with `docker: true` runs in `docker.namespace` (`agent-ci-docker`, Pod Security privileged). Only its `dind` sidecar is privileged.
   Repository code in that step can gain root on its node, so the step runs only on NodePool `ci-docker` with taint `opspresso.com/ci-docker`, which
-  no other step tolerates. Two template-level identities exist there, and no step that runs repository code holds AWS.
+  no other step tolerates. Two template-level identities exist there, and no step container that runs repository code gets an AWS identity.
+  Node root from that step still reaches the shared Auto Mode node role (ECR pull in the whole account, and the `AmazonEKSAutoNodePolicy`
+  access entry), and the node's network, where Pod NetworkPolicies do not apply.
   `ci-forge-publish` (Pod Identity push to the scratch registry) runs pinned images without a checkout. It pushes the archive to a registry inside
   its Pod first, and copies the image to the scratch registry only if the manifest that crane made has no `urls` and only `docker save` media
   types. `ci-forge-kube` (Role `ci-forge-check` in `kubernetesCheck.namespace`) holds the mutex of that namespace. A WorkflowTemplate with a
   token step deletes every Pod when it ends (`podGC: OnPodCompletion`). The executor token stays a Secret (Argo 4.1.6 has no projected form)
-  whose only grant is `workflowtaskresults` create and patch.
+  whose only grant is `workflowtaskresults` create and patch. Admission policy `agent-ci-task-results` refuses a task result with `{{` or `}}` in
+  any Workflow namespace: Argo substitutes a task output in the next step's inputs again.
   Admission policy `agent-ci-forge-sandboxes` covers `kubernetesCheck.namespace`: Pods (user namespace, the check NodePool, account `sandbox`
   without a token, emptyDir volumes only, images from `scratchRegistry` by digest), ServiceAccount tokens (one hour at most) and the
   ResourceQuotas that `ci-forge-kube` creates (`sandbox-count` only). CI cannot write its ResourceQuota `ci-ceiling`.

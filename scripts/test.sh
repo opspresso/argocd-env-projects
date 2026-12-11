@@ -523,9 +523,16 @@ contract_refuses "token Pods kept after they fail" "Pod deleted when it ends" \
   "$(sed 's/strategy: OnPodCompletion/strategy: OnPodSuccess/' <<<"$ci")"
 contract_refuses "the Docker step on a shared NodePool" "on NodePool ci-docker" \
   "$(sed 's|karpenter.sh/nodepool: ci-docker|karpenter.sh/nodepool: gha-runners|' <<<"$ci")"
+contract_refuses "a task result policy without the Docker namespace" "covers every Workflow namespace" \
+  "$(sed '/^            - agent-ci-docker$/d' <<<"$ci")"
+contract_refuses "a task result policy that admits braces" "refuses double braces" \
+  "$(sed "s/!s.contains('{{') \&\& !s.contains('}}')/true/" <<<"$ci")"
+contract_refuses "a task result policy that misses patches" "every create and update of a task result" \
+  "$(sed '/resources: \[workflowtaskresults\]/{n;s/\[CREATE, UPDATE\]/[CREATE]/;}' <<<"$ci")"
 
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
-# inside the Pod and records each copy to the scratch registry. The Pod paths move into a temporary directory.
+# inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
+# directory.
 publish_dir=$(mktemp -d)
 mkdir -p "$publish_dir/bin"
 cat > "$publish_dir/bin/crane" <<'STUB'
@@ -534,8 +541,8 @@ case "$1" in
   auth) cat > /dev/null ;;
   registry) exec sleep 30 ;;
   catalog | push) ;;
-  manifest) printf '%s' "$MANIFEST" ;;
-  copy) echo "$3" >> "$PUBLISH/copied" ;;
+  manifest) case "$2" in *@sha256:*) printf '%s' "$MANIFEST" ;; *) exit 1 ;; esac ;;
+  copy) echo "$2 $3" >> "$PUBLISH/copied" ;;
   digest)
     case "$2" in
       127.0.0.1:*) echo sha256:staged ;;
@@ -556,20 +563,28 @@ publish() {
     sh -eu script.sh > log 2>&1) && [ -f "$run/copied" ] && cat "$run/out/image"
 }
 manifest() {
-  printf '{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":1,"digest":"sha256:c"},"layers":[%s]}' "$1"
+  printf '{"schemaVersion":2,"mediaType":"%s","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":1,"digest":"sha256:c"},"layers":[%s]}' \
+    "${2:-application/vnd.docker.distribution.manifest.v2+json}" "$1"
 }
 layer='{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":1,"digest":"sha256:a"}'
-if [ "$(publish "$(manifest "$layer")")" = "registry.example/agent-ci/agent-forge-sandbox@sha256:staged" ]; then
-  pass "publish copies a checked image to the scratch registry"; else fail "publish copies a checked image to the scratch registry"; fi
+if [ "$(publish "$(manifest "$layer")")" = "registry.example/agent-ci/agent-forge-sandbox@sha256:staged" ] \
+  && [ "$(cat "$publish_dir/run/copied")" = "127.0.0.1:5000/image@sha256:staged registry.example/agent-ci/agent-forge-sandbox:run-1" ]; then
+  pass "publish copies the checked digest to the scratch registry"; else fail "publish copies the checked digest to the scratch registry"; fi
 publish_refuses() {
-  if publish "$(manifest "$2")" "${3:-}" > /dev/null || [ -f "$publish_dir/run/copied" ] || ! grep -q "not in the image itself" "$publish_dir/run/log"; then
+  if publish "$2" > /dev/null || [ -f "$publish_dir/run/copied" ] || ! grep -q "not in the image itself" "$publish_dir/run/log"; then
     fail "publish refuses $1 before the scratch registry"; else pass "publish refuses $1 before the scratch registry"; fi
 }
-publish_refuses "a layer with urls" \
-  '{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":1,"digest":"sha256:a","urls":["http://example.invalid/l"]}'
-publish_refuses "a foreign layer" '{"mediaType":"application/vnd.docker.image.rootfs.foreign.diff.tar.gzip","size":1,"digest":"sha256:a"}'
+publish_refuses "a layer with urls" "$(manifest \
+  '{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":1,"digest":"sha256:a","urls":["http://example.invalid/l"]}')"
+publish_refuses "a foreign layer" \
+  "$(manifest '{"mediaType":"application/vnd.docker.image.rootfs.foreign.diff.tar.gzip","size":1,"digest":"sha256:a"}')"
 publish_refuses "a non-distributable OCI layer" \
-  '{"mediaType":"application/vnd.oci.image.layer.nondistributable.v1.tar+gzip","size":1,"digest":"sha256:a"}'
+  "$(manifest '{"mediaType":"application/vnd.oci.image.layer.nondistributable.v1.tar+gzip","size":1,"digest":"sha256:a"}')"
+publish_refuses "an image without layers" "$(manifest '')"
+publish_refuses "an OCI image manifest" "$(manifest "$layer" application/vnd.oci.image.manifest.v1+json)"
+publish_refuses "a manifest without media types" '{"schemaVersion":2}'
+publish_refuses "a manifest without its own media type" \
+  "$(manifest "$layer,$layer" | sed 's|"mediaType":"application/vnd.docker.distribution.manifest.v2+json",||')"
 rm -rf "$publish_dir"
 
 if command -v argo >/dev/null; then

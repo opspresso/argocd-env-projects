@@ -1,0 +1,47 @@
+{{- $namespaces := list .Release.Namespace }}
+{{- if include "ci.docker" . }}{{ $namespaces = append $namespaces .Values.docker.namespace }}{{ end }}
+# Step outputs reach the controller's template substitution. Argo puts a task output (agent-forge-verify:
+# tasks.publish.outputs.parameters.image) into the inputs of the next step and substitutes double-brace text in that
+# value again, expressions included. Each Workflow namespace's executor token (ci-verify, a Secret that does not
+# expire) may create and patch WorkflowTaskResults, and a step that gains node root can read it. So a task result here
+# carries no double brace in a string that the controller reads. No template here writes one: publish writes an image
+# digest reference, and no template references outputs.result, so Argo captures no step stdout.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-ci-task-results
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- range $namespaces }}
+            - {{ . }}
+            {{- end }}
+    resourceRules:
+      - apiGroups: [argoproj.io]
+        apiVersions: ["*"]
+        resources: [workflowtaskresults]
+        operations: [CREATE, UPDATE]
+  validations:
+    - expression: >-
+        !has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p,
+        [p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : '', has(p.globalName) ? p.globalName : '']
+        .all(s, !s.contains('{{ "{{" }}') && !s.contains('{{ "}}" }}')))
+      message: Task result parameters here contain no double braces.
+    - expression: >-
+        !has(object.outputs) ||
+        [has(object.outputs.result) ? object.outputs.result : '', has(object.outputs.exitCode) ? object.outputs.exitCode : '']
+        .all(s, !s.contains('{{ "{{" }}') && !s.contains('{{ "}}" }}'))
+      message: Task result output and exit code here contain no double braces.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-ci-task-results
+spec:
+  policyName: agent-ci-task-results
+  validationActions: [Deny]

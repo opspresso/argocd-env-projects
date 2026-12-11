@@ -27,6 +27,12 @@ Sensor는 argument가 되는 payload 값마다 filter를 둡니다. 두 commit�
 예외는 [agent-forge-verify](#agent-forge-verify)의 `publish`(코드를 실행하지 않음)와 `kubernetes`(검사용 token)뿐입니다.
 deploy key는 이름이 `checkout`으로 시작하는 init container만 mount합니다. 다만 agent-forge의 `runtime` step은 노드 root를 얻을 수 있습니다([노드 격리](#노드-격리)).
 
+step 출력도 controller가 다시 평가합니다. Argo는 task 출력(예: `tasks.publish.outputs.parameters.image`)을 다음 step의 입력에 넣을 때
+그 값 안의 `{{...}}`를 다시 치환합니다. 출력은 각 namespace의 executor token(`ci-verify`)이 WorkflowTaskResult로 씁니다. 이 token은
+만료되지 않고 노드 root로 읽을 수 있으므로, admission policy `agent-ci-task-results`가 `agent-ci`·`agent-ci-docker`에서 parameter의
+이름·값·default·globalName과 `outputs.result`·`exitCode`에 `{{`나 `}}`가 있는 task result의 생성과 수정을 거부합니다(`failurePolicy: Fail`).
+정상 출력에는 중괄호가 없습니다. `publish`는 image digest를 쓰고, `outputs.result`를 읽는 template이 없어 Argo가 step의 stdout을 모으지 않습니다.
+
 ## agent-plugins-verify
 
 `agent-plugins-verify`는 저장소 `scripts/check.sh`의 다섯 단계를 세 step으로 실행합니다.
@@ -84,8 +90,13 @@ NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-sha
 
 - 같은 노드에서 실행 중인 다른 `runtime` Pod(같은 저장소의 다른 PR이나 main)의 파일과 checkout deploy key(읽기 전용)
 - executor token `ci-verify.service-account-token`. Argo 4.1.6은 executor token을 Secret에서만 mount하므로 만료되지 않는 token입니다.
-  이 token의 권한은 `agent-ci-docker`의 `workflowtaskresults` 생성·수정뿐입니다.
-- 노드 역할(다른 pool의 노드와 같은 역할)
+  이 token의 권한은 `agent-ci-docker`의 `workflowtaskresults` 생성·수정뿐이고, policy `agent-ci-task-results`가 출력에 식을 넣지 못하게 합니다.
+- 노드 역할. 모든 Auto Mode 노드가 같은 역할을 씁니다. 계정의 모든 ECR 저장소에서 image를 받을 수 있고(`AmazonEC2ContainerRegistryPullOnly`,
+  `AmazonEKSWorkerNodeMinimalPolicy`), cluster access entry(EC2 유형)로 `AmazonEKSAutoNodePolicy`를 받습니다.
+- 노드의 network namespace. Pod의 NetworkPolicy가 적용되지 않으므로 다음에 닿습니다.
+  - 노드 security group이 허용하는 VPC 안의 서비스
+  - Loki push API(`addon-loki/loki:3100`). 인증(`auth_enabled: false`)과 NetworkPolicy가 없으므로 아무 stream에나 로그를 쓸 수 있습니다.
+  - 다른 노드의 Pod 중 ingress NetworkPolicy가 없는 것
 - 모든 taint를 허용하는 DaemonSet의 Pod token. eks-demo에서는 다음 둘이고, 둘 다 Node를 수정할 수 없습니다(2026-12-11 확인).
   - `addon-alloy/alloy`: 모든 namespace의 Pod 읽기
   - `addon-prometheus/prometheus-node-exporter`: 없음
@@ -118,7 +129,7 @@ taint만 허용하므로 `ci-docker`·`gha-runners`·Agent Forge Sandbox pool에
 | admission policy `agent-ci-forge-sandboxes`: Pod | `agent-ci-forge`의 Pod(생성·수정, ephemeral container 포함)는 `hostUsers: false`, nodeSelector `karpenter.sh/nodepool: ci-sandboxes`, toleration은 `agent-forge/workspace`(와 Kubernetes 기본 not-ready·unreachable)만, ServiceAccount `sandbox`에 token 없음, volume은 `emptyDir`만, image는 `<scratchRegistry>/agent-forge-sandbox@sha256:`로 시작하는 것만 허용합니다. `image` volume은 노드가 자기 자격 증명으로 어떤 private image든 받아 오게 하므로 거부합니다 |
 | admission policy: token | `agent-ci-forge`의 ServiceAccount token은 1시간 이하만 발급합니다. 검사는 `controller`의 token을 30분으로 요청합니다. token을 Pod나 Secret에 묶을 수는 없습니다. 묶을 대상은 같은 namespace에 있어야 하는데 검사는 다른 namespace에서 실행하고 Secret을 만들 수 없기 때문입니다 |
 | admission policy: quota | `ci-forge-kube`가 만드는 ResourceQuota는 `sandbox-count`뿐입니다. 다른 이름은 검사가 지울 수 없어서, `pods: 0` 같은 quota가 이후 검사를 모두 막을 수 있기 때문입니다 |
-| admission policy 공통 | 한 policy가 Pod·token·ResourceQuota를 모두 다룹니다(AppProject `ci`가 이 이름만 허용). 각 규칙은 자기 resource에만 적용되므로 type checking 경고가 status에 나옵니다. 정책 평가가 실패해도 거부합니다(`failurePolicy: Fail`) |
+| admission policy 공통 | 한 policy가 Pod·token·ResourceQuota를 모두 다룹니다(AppProject `ci`가 이 이름과 `agent-ci-task-results`만 허용). 각 규칙은 자기 resource에만 적용되므로 type checking 경고가 status에 나옵니다. 정책 평가가 실패해도 거부합니다(`failurePolicy: Fail`) |
 | RBAC | `ci-forge-kube`는 `agent-ci-forge`의 Role `ci-forge-check`만 받습니다: ServiceAccount `controller`의 token 발급, ResourceQuota 생성과 `sandbox-count`의 수정·삭제, `ci-ceiling` 읽기, Pod·Job 읽기·삭제, Event 읽기. Secret 읽기, RBAC 변경, Pod 직접 생성은 없습니다. `controller`(검사가 Forge의 Kubernetes provider에 주는 계정)는 Job 읽기·생성·삭제와 Pod 읽기·exec만 받습니다 |
 | ResourceQuota `ci-ceiling` | Pod·Job 수와 `requests.cpu`는 `maxPods`, `requests.memory`는 `maxPods`Gi, `limits.memory`는 `2 × maxPods`Gi, PVC·Service는 0입니다. CI는 이 quota를 수정할 수 없습니다. agent-forge `scripts/kubernetes-check.ts`의 CI mode는 label `ci.opspresso.com/forge-check=true`인 이 quota가 없으면 실행하지 않습니다 |
 | NetworkPolicy `ci-sandboxes` | Sandbox Pod는 연결을 받지 않고, DNS와 API server(443)에만 나갈 수 있습니다 |
@@ -196,7 +207,7 @@ argocd-env-addons가 이 chart를 배포합니다.
 - namespace `agent-ci-docker`와 `agent-ci-forge`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
   Argo CD가 지우지 않습니다.
 - AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`와 ValidatingAdmissionPolicy·
-  ValidatingAdmissionPolicyBinding `agent-ci-forge-sandboxes`만 허용합니다. namespace 안에서는 이 chart가 만드는 종류만 허용합니다.
+  ValidatingAdmissionPolicyBinding `agent-ci-forge-sandboxes`·`agent-ci-task-results`만 허용합니다. namespace 안에서는 이 chart가 만드는 종류만 허용합니다.
   chart에 새 종류를 추가하면 AppProject `ci`에도 추가합니다.
 - external-secrets: ClusterSecretStore `secrets-manager`가 `agent-ci`와 `agent-ci-docker`를 허용합니다.
 

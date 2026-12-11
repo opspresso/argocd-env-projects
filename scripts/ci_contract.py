@@ -2,6 +2,7 @@
 
 Prints one line per check and exits 1 when any check fails.
 """
+import json
 import re
 import sys
 
@@ -185,8 +186,36 @@ for ns in objects("Namespace"):
     check(f"{ns['metadata']['name']}: Pod Security {level} only where a Docker daemon runs",
           level == ("privileged" if ns["metadata"]["name"] in workflow_namespaces else "baseline"))
 
+# Step outputs: the controller substitutes a task output in the next step's inputs again, and the executor token of
+# each Workflow namespace (on the node) may write task results. A policy keeps double braces out of every string the
+# controller reads from a task result, in every Workflow namespace.
+TASK_RESULTS = "agent-ci-task-results"
+BRACE_FREE = "!s.contains('{{') && !s.contains('}}')"
+task_results = [p for p in objects("ValidatingAdmissionPolicy") if p["metadata"]["name"] == TASK_RESULTS]
+check("a task result policy covers every Workflow namespace", len(task_results) == 1 and task_results[0]["spec"]["matchConstraints"]
+      ["namespaceSelector"]["matchExpressions"] == [{"key": "kubernetes.io/metadata.name", "operator": "In",
+                                                    "values": sorted(workflow_namespaces)}])
+if task_results:
+    policy = task_results[0]
+    bindings = [b for b in objects("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == TASK_RESULTS]
+    check("the task result policy denies, and fails closed",
+          policy["spec"]["failurePolicy"] == "Fail" and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]]
+          and not any(b["spec"].get("matchResources") for b in bindings))
+    check("the task result policy covers every create and update of a task result",
+          [(r["apiGroups"], r["resources"], r["operations"]) for r in policy["spec"]["matchConstraints"]["resourceRules"]]
+          == [(["argoproj.io"], ["workflowtaskresults"], ["CREATE", "UPDATE"])])
+    expressions = [" ".join(v["expression"].split()) for v in policy["spec"]["validations"]]
+    check("the task result policy refuses double braces in parameters, the output and the exit code", expressions == [
+        "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, [p.name, has(p.value) ? "
+        "p.value : '', has(p.default) ? p.default : '', has(p.globalName) ? p.globalName : ''] .all(s, " + BRACE_FREE + "))",
+        "!has(object.outputs) || [has(object.outputs.result) ? object.outputs.result : '', has(object.outputs.exitCode) ? "
+        "object.outputs.exitCode : ''] .all(s, " + BRACE_FREE + ")",
+    ])
+for (_, name), template in templates.items():
+    check(f"{name}: no template reads outputs.result, so Argo captures no step output", "outputs.result" not in json.dumps(template))
+
 # The Kubernetes check namespace: who holds what, and the admission policy that bounds the Pods.
-policies = objects("ValidatingAdmissionPolicy")
+policies = [p for p in objects("ValidatingAdmissionPolicy") if p["metadata"]["name"] != TASK_RESULTS]
 for policy in policies:
     selector = policy["spec"]["matchConstraints"]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
     bindings = [b for b in objects("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == policy["metadata"]["name"]]
