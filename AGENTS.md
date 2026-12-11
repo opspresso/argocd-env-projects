@@ -104,8 +104,8 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   its Pod first, and copies the image to the scratch registry only if the manifest that crane made has no `urls` and only `docker save` media
   types. `ci-forge-kube` (Role `ci-forge-check` in `kubernetesCheck.namespace`) holds the mutex of that namespace. A WorkflowTemplate with a
   token step deletes every Pod when it ends (`podGC: OnPodCompletion`). The executor token stays a Secret (Argo 4.1.6 has no projected form)
-  whose only grant is `workflowtaskresults` create and patch. Admission policy `agent-ci-task-results` refuses a task result with `{{` or `}}` in
-  any Workflow namespace: Argo substitutes a task output in the next step's inputs again.
+  whose only grant is `workflowtaskresults` create and patch. Admission policy `agent-ci-task-results` refuses a task result with `{{` or `}}`, or
+  with an output artifact, in any Workflow namespace: Argo substitutes a task output in the next step's inputs again.
   Admission policy `agent-ci-forge-sandboxes` covers `kubernetesCheck.namespace`: Pods (user namespace, the check NodePool, account `sandbox`
   without a token, emptyDir volumes only, images from `scratchRegistry` by digest), ServiceAccount tokens (one hour at most) and the
   ResourceQuotas that `ci-forge-kube` creates (`sandbox-count` only). CI cannot write its ResourceQuota `ci-ceiling`.

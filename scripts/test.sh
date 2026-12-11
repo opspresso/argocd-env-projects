@@ -525,6 +525,8 @@ contract_refuses "the Docker step on a shared NodePool" "on NodePool ci-docker" 
   "$(sed 's|karpenter.sh/nodepool: ci-docker|karpenter.sh/nodepool: gha-runners|' <<<"$ci")"
 contract_refuses "a task result policy without the Docker namespace" "covers every Workflow namespace" \
   "$(sed '/^            - agent-ci-docker$/d' <<<"$ci")"
+contract_refuses "a task result policy that admits output artifacts" "refuses double braces" \
+  "$(sed 's/|| size(object.outputs.artifacts) == 0/|| true/' <<<"$ci")"
 contract_refuses "a task result policy that admits braces" "refuses double braces" \
   "$(sed "s/!s.contains('{{') \&\& !s.contains('}}')/true/" <<<"$ci")"
 contract_refuses "a task result policy that misses patches" "every create and update of a task result" \

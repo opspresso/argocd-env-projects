@@ -48,7 +48,7 @@ kubernetesCheck:
   nodePool: ci-sandboxes
   # Run the check for pull requests too, not only for pushes to main. Turn it on only when the admission policy,
   # the NodePool, the quotas and the NetworkPolicy of the namespace are live.
-  onPullRequest: false
+  onPullRequest: true
   # Sandbox Pods at a time; keep equal to ci_sandbox_max_pods (terraform-env-opsp 7-eks-shared). Each takes 1 CPU.
   maxPods: 3
 # The Kubernetes API server that verify Pods reach on 443 (the Argo executor reports step results there): the Service
