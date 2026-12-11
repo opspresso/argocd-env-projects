@@ -14,6 +14,7 @@ python3 scripts/test_http_health.py
 python3 scripts/test_eb_isolation.py
 python3 scripts/test_vmss.py
 python3 scripts/test_parameters.py
+python3 scripts/test_deploy_render.py
 # A workload values file without a host.
 hostless=$(mktemp); trap 'rm -f "$hostless"' EXIT
 
