@@ -633,9 +633,18 @@ fails "the release publishes to the ECR repository agent-forge only" "release.re
   helm template ci charts/ci "${ci_set[@]}" --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
 fails "the release has no publish mode yet" "release.mode must be off or dry" \
   helm template ci charts/ci "${ci_set[@]}" --set release.mode=publish
-refuse "nothing of the release renders before argocd-env-addons passes its registry" 'agent-release' \
-  "$(helm template ci charts/ci "${ci_set[@]}" --set release.registry=)"
-refuse "nothing of the release renders in mode off" 'agent-release' "$(helm template ci charts/ci "${ci_set[@]}" --set release.mode=off)"
+# $1 without policy agent-release-secret-stores, which renders whatever the release mode.
+without_store_pin() { python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d["metadata"]["name"] != "agent-release-secret-stores"]
+print(yaml.safe_dump_all(docs))' <<<"$1"; }
+no_registry=$(helm template ci charts/ci "${ci_set[@]}" --set release.registry=)
+mode_off=$(helm template ci charts/ci "${ci_set[@]}" --set release.mode=off)
+refuse "nothing of the release renders before argocd-env-addons passes its registry" 'agent-release' "$(without_store_pin "$no_registry")"
+refuse "nothing of the release renders in mode off" 'agent-release' "$(without_store_pin "$mode_off")"
+expect "the SecretStore pin renders before the registry, since the role outlives the release" \
+  '^  name: agent-release-secret-stores$' "$no_registry"
+expect "the SecretStore pin renders in mode off" '^  name: agent-release-secret-stores$' "$mode_off"
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
 expect "the webhook secret comes from Secrets Manager" 'key: "/k8s/common/agent-ci-github-webhook-secret"' "$ci"
@@ -773,6 +782,12 @@ contract_refuses "a SecretStore policy that misses additional roles" "finds the 
   "$(sed 's/+ (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : \[\])//' <<<"$ci")"
 contract_refuses "a SecretStore policy that misses the ClusterGenerator role" "finds the role in every AWS role field" \
   "$(sed '/stsSessionTokenSpec.role)$/,+1d' <<<"$ci")"
+contract_refuses "a SecretStore policy that misses a role with whitespace around it" "finds the role in every AWS role field" \
+  "$(sed "s/r.lowerAscii().contains('agent-release-secrets')/r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role\/(.*\/)?agent-release-secrets\$')/" <<<"$ci")"
+contract_refuses "a release Workflow policy that admits braces in arguments" "parameter arguments without a double brace" \
+  "$(sed "s/\&\& (!has(p.value) || (!p.value.contains('{{') \&\& !p.value.contains('}}')))//" <<<"$ci")"
+contract_refuses "a release Workflow policy that admits artifact arguments" "parameter arguments without a double brace" \
+  "$(sed "s/variables.spec.arguments.all(k, k == 'parameters')/true/" <<<"$ci")"
 contract_refuses "a SecretStore policy that admits a ClusterSecretStore" "admits the role only in a SecretStore" \
   "$(sed "s/&& request.kind.kind == 'SecretStore'//" <<<"$ci")"
 

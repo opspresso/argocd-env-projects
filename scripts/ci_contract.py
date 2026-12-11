@@ -559,20 +559,25 @@ if workflows_policy:
           and not spec.get("matchConditions"))
     variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
     validations = [flat(v["expression"]) for v in spec["validations"]]
-    check(f"{WORKFLOWS_POLICY}: a Workflow sets workflowTemplateRef by name and arguments; an update keeps both and may only stop or suspend",
+    check(f"{WORKFLOWS_POLICY}: a Workflow sets workflowTemplateRef by name and parameter arguments without a double brace; "
+          "an update keeps both and may only stop or suspend",
           variables == {"spec": "has(object.spec) ? object.spec : {}", "fields": "request.operation == 'CREATE' ? "
                         "['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']"}
           and validations == ["variables.spec.all(k, k in variables.fields)",
                               "has(variables.spec.workflowTemplateRef) && variables.spec.workflowTemplateRef.all(k, k == 'name')",
+                              "!has(variables.spec.arguments) || variables.spec.arguments.all(k, k == 'parameters')",
+                              flat("""!has(variables.spec.arguments) || !has(variables.spec.arguments.parameters)
+                                || variables.spec.arguments.parameters.all(p, p.all(k, k in ['name', 'value', 'default'])
+                                && (!has(p.value) || (!p.value.contains('{{') && !p.value.contains('}}')))
+                                && (!has(p.default) || (!p.default.contains('{{') && !p.default.contains('}}'))))"""),
                               flat("""request.operation == 'CREATE' || (variables.spec.workflowTemplateRef == oldObject.spec.workflowTemplateRef
                                 && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
                                 : !has(oldObject.spec.arguments)))""")])
 # Role agent-release-secrets only in a SecretStore of the release namespace.
 stores_policy, bindings = one_policy(STORES_POLICY)
-check(f"{STORES_POLICY}: exists with the release, denies and fails closed",
-      (stores_policy is not None) == bool(release_namespaces) and (stores_policy is None or (
-          stores_policy["spec"]["failurePolicy"] == "Fail" and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]]
-          and not any(b["spec"].get("matchResources") for b in bindings))))
+check(f"{STORES_POLICY}: exists whatever the release mode, denies and fails closed",
+      stores_policy is not None and stores_policy["spec"]["failurePolicy"] == "Fail"
+      and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]] and not any(b["spec"].get("matchResources") for b in bindings))
 if stores_policy:
     spec = stores_policy["spec"]
     flat = lambda x: " ".join(x.split())
@@ -584,8 +589,8 @@ if stores_policy:
           and not spec.get("matchConditions"))
     variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
     check(f"{STORES_POLICY}: reads a store or generator without a spec, and finds the role in every AWS role field of "
-          "External Secrets 2.15 (store role and additional roles, generator role, ClusterGenerator role), by name in any "
-          "partition or path",
+          "External Secrets 2.15 (store role and additional roles, generator role, ClusterGenerator role): any role string "
+          "that contains the name",
           variables.get("spec") == "has(object.spec) ? object.spec : {}"
           and variables.get("aws") == flat("""has(variables.spec.provider) && has(variables.spec.provider.aws)
             ? variables.spec.provider.aws : {}""")
@@ -597,11 +602,10 @@ if stores_policy:
             ? [variables.generator.ecrAuthorizationTokenSpec.role] : [])
             + (has(variables.generator.stsSessionTokenSpec) && has(variables.generator.stsSessionTokenSpec.role)
             ? [variables.generator.stsSessionTokenSpec.role] : [])""")
-          and variables.get("releaseRole") == flat(r"""variables.roles.exists(r,
-            r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$'))"""))
+          and variables.get("releaseRole") == "variables.roles.exists(r, r.lowerAscii().contains('agent-release-secrets'))")
     check(f"{STORES_POLICY}: admits the role only in a SecretStore of the release namespace",
-          [flat(v["expression"]) for v in spec["validations"]] == [flat(f"""!variables.releaseRole || (request.kind.group == 'external-secrets.io'
-            && request.kind.kind == 'SecretStore' && request.namespace == '{sorted(release_namespaces)[0]}')""")])
+          [flat(v["expression"]) for v in spec["validations"]] == [flat("""!variables.releaseRole || (request.kind.group == 'external-secrets.io'
+            && request.kind.kind == 'SecretStore' && request.namespace == 'agent-release')""")])
 check("no ServiceAccount or template of the release namespace has an image pull Secret", not any(
     a.get("imagePullSecrets") for a in objects("ServiceAccount") if namespace(a) in release_namespaces) and not any(
     "imagePullSecrets" in json.dumps(t) for (ns, _), t in templates.items() if ns in release_namespaces))

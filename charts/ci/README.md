@@ -190,6 +190,9 @@ gate는 commit이 통과하면 그 commit의 파일(`git archive`)과 SHA를 han
    - 그 Workflow의 commit은 태그 commit이거나, 같은 tree를 가진 commit(main에 그대로 들어간 PR head)입니다.
    - 태그 commit의 verify가 아직 없거나 실행 중이면 최대 70분 기다립니다.
    - 태그 commit의 verify가 모두 끝났는데 통과한 것이 없으면 바로 실패합니다. verify Workflow를 `argo retry`로 다시 실행한 뒤 이 Workflow를 다시 실행합니다.
+     릴리즈 Workflow는 `argo retry -n agent-release <Workflow>`나 `argo resubmit -n agent-release <Workflow>`로 다시 실행합니다.
+     `-p`(parameter)나 `--entrypoint` 없이 실행합니다. 둘 다 같은 template과 arguments로 다시 실행합니다.
+     policy `agent-release-workflows`는 `argo retry -p`(arguments 변경)와 `--entrypoint`를 거부합니다. `argo resubmit -p`는 거부되지 않지만 다른 태그의 릴리즈가 되므로 쓰지 않습니다.
 
 **build:** gate가 넘긴 소스로 두 image를 `linux/arm64`로 build하고 `org.opencontainers.image.revision` label에 commit을 넣습니다.
 - application image(`.`)와 full Sandbox image(`sandbox`, `--target full`)를 만듭니다.
@@ -208,6 +211,7 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
 **격리:**
 - namespace `agent-release`에서는 PR 코드를 실행하지 않습니다. Workflow는 `ci-sensor`만 만들고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
   admission policy `agent-release-workflows`는 이 namespace의 Workflow가 `spec.workflowTemplateRef`(이름만)와 `spec.arguments`만 갖게 합니다.
+  arguments는 parameter(`name`·`value`·`default`)만 받고, 값과 기본값에 `{{`·`}}`가 있으면 거부합니다. controller가 arguments도 template으로 치환하기 때문입니다.
   `entrypoint`로 gate를 건너뛸 수 없습니다. 변경은 `shutdown`·`suspend`만 허용하고, template과 arguments는 바꿀 수 없습니다.
 - `build`는 privileged dind로 노드 root를 얻을 수 있습니다. 노드 root는 그 노드에 있는 Pod의 volume과 노드 자격 증명을 읽을 수 있습니다.
   PR 코드가 노드 root를 얻을 수 있는 `ci-docker`에서는 release image를 build하지 않습니다.
@@ -236,7 +240,8 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
   - admission policy `agent-release-secret-stores`는 위 주체 모두에 적용됩니다. controller가 이 역할을 assume하게 하는 객체를 `agent-release`의 SecretStore로만 허용합니다.
     - 확인하는 필드는 External Secrets 2.15 CRD의 AWS 역할 필드 전부입니다: store의 `provider.aws.role`·`additionalRoles`, generator `ECRAuthorizationToken`·`STSSessionToken`의 `role`, `ClusterGenerator`의 같은 두 spec.
     - ClusterSecretStore, 다른 namespace의 SecretStore, 이 역할을 쓰는 generator는 거부합니다.
-    - 역할 이름으로 비교합니다. `release.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
+    - 역할 문자열에 역할 이름이 들어 있으면(대소문자, partition, path, 앞뒤 공백·줄바꿈과 무관) 이 역할로 봅니다. `release.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
+    - 이 policy는 릴리즈 mode와 관계없이 항상 렌더링합니다. 릴리즈를 꺼도 IAM 역할과 그 trust는 남기 때문입니다.
   - `scripts/ci_contract.py`도 이 chart가 SecretStore를 `agent-release`에만 두는지 검사합니다.
 - 이 namespace의 checkout key는 `agent-ci-docker`의 key와 다른 읽기 전용 deploy key입니다(`/agent-release/checkout-agent-forge`).
 
