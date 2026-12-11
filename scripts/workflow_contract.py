@@ -41,7 +41,9 @@ for name, entry in ENTRYPOINTS.items():
     assert spec["entrypoint"] == entry, name
     # Agent Runway reads results and logs: Workflows stay 1 day. The build and deploy steps keep every Pod as long,
     # so deployment_logs can return a successful step's output too; resource-sync output is not read.
-    assert spec["ttlStrategy"] == {"secondsAfterSuccess": 86400, "secondsAfterFailure": 86400}, name
+    # secondsAfterCompletion covers phase Error, which Argo's TTL counts as neither success nor failure: without it
+    # an Error Workflow is never removed.
+    assert spec["ttlStrategy"] == {"secondsAfterSuccess": 86400, "secondsAfterFailure": 86400, "secondsAfterCompletion": 86400}, name
     if name in ("app-build-v2", "app-deploy", "app-remove", "app-deploy-eb", "app-remove-eb", *VMSS):
         # Explicit, because the controller's workflowDefaults (OnPodSuccess) apply when podGC is absent.
         assert spec["podGC"] == {"strategy": "OnWorkflowCompletion", "deleteDelayDuration": "24h"}, name

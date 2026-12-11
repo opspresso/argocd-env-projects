@@ -9,9 +9,12 @@ spec:
   serviceAccountName: delivery-runner
   # A large build (for example Elasticsearch, 40 to 90 minutes) must finish once more after a Spot reclaim.
   activeDeadlineSeconds: 10800
+  # Argo's TTL counts a Workflow in phase Error (a step that could not run) as neither success nor failure: only
+  # secondsAfterCompletion removes it.
   ttlStrategy:
     secondsAfterSuccess: 86400
     secondsAfterFailure: 86400
+    secondsAfterCompletion: 86400
   # Every step's Pod stays a day after the Workflow ends so Agent Runway can return its logs. Set it here: without
   # podGC the controller's workflowDefaults (OnPodSuccess) remove each Pod as soon as it succeeds.
   podGC:

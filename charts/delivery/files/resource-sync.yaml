@@ -21,9 +21,12 @@ spec:
       - name: "resources-{{workflow.parameters.project}}-{{workflow.parameters.environment}}"
   serviceAccountName: delivery-runner
   activeDeadlineSeconds: 600
+  # Argo's TTL counts a Workflow in phase Error (a step that could not run) as neither success nor failure: only
+  # secondsAfterCompletion removes it.
   ttlStrategy:
     secondsAfterSuccess: 86400
     secondsAfterFailure: 86400
+    secondsAfterCompletion: 86400
   # Failed Pods stay until the TTL so Agent Runway can return their logs.
   podGC:
     strategy: OnWorkflowSuccess
