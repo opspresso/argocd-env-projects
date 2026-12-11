@@ -13,9 +13,12 @@ spec:
       - name: "deploy-{{workflow.parameters.project}}-{{workflow.parameters.environment}}"
   serviceAccountName: delivery-target
   activeDeadlineSeconds: 9000
+  # Argo's TTL counts a Workflow in phase Error (a step that could not run) as neither success nor failure: only
+  # secondsAfterCompletion removes it.
   ttlStrategy:
     secondsAfterSuccess: 86400
     secondsAfterFailure: 86400
+    secondsAfterCompletion: 86400
   podGC:
     strategy: OnWorkflowCompletion
     deleteDelayDuration: 24h
