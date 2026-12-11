@@ -817,6 +817,14 @@ contract_refuses "a release Pod policy that only warns" "agent-release-pods: den
   "$(sed '/^  policyName: agent-release-pods$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
 contract_refuses "a release Pod policy that ignores a toleration of every taint" "or every taint, or selects ci-release" \
   "$(sed "s/: (has(t.operator) \&\& t.operator == 'Exists')))/: false))/" <<<"$ci")"
+contract_refuses "a release Workflow policy that lets argo retry run a finished Workflow" "a finished Workflow stays finished" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == "agent-release-workflows":
+        d["spec"]["validations"].pop()
+print(yaml.safe_dump_all(docs))' <<<"$ci")"
 contract_refuses "a release build without a node of its own" "on a node of its own" \
   "$(change_steps 't["name"] == "build"' 't["nodeSelector"].pop("node-restriction.kubernetes.io/ci-release-run")')"
 contract_refuses "a pins update on a node that other runs share" "on a node of its own" \

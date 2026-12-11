@@ -152,7 +152,8 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   a Secret volume goes only to the account in `secretReaders`; and no Pod reads a Secret through env or a projected volume, is
   placed by `nodeName`, or gets an ephemeral container. Policy `agent-release-workflows` keeps each Workflow there to
   `workflowTemplateRef` (name only) and `arguments` (parameters with `name`, `value` and `default` only and no double brace;
-  an update may add only `shutdown` or `suspend`). Policy
+  an update may add only `shutdown` or `suspend`, and a finished Workflow stays finished: `argo retry` would create the failed
+  Pods again under their names, on the node of the failed attempt, so use `argo resubmit`). Policy
   `agent-release-secret-stores` has a table of each release secrets role and its one SecretStore (`agent-release-secrets`:
   `agent-release/agent-release`; `agent-release-github-app`: `agent-release/agent-release-github-app`) and admits a store or
   generator that names a role of the table (every AWS role field of the External Secrets 2.15 CRDs; any role string that

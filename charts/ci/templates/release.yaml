@@ -440,6 +440,14 @@ spec:
         && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
         : !has(oldObject.spec.arguments)))
       message: A Workflow here keeps its template and arguments.
+    # A finished Workflow stays finished. argo retry resets the failed nodes and creates their Pods again under the same
+    # names, so a repository code Pod would select the node of its failed attempt (policy agent-release-pods, ownNode).
+    # argo resubmit makes a new Workflow with new Pod names.
+    - expression: >-
+        request.operation == 'CREATE' || !has(oldObject.status) || !has(oldObject.status.phase)
+        || !(oldObject.status.phase in ['Succeeded', 'Failed', 'Error'])
+        || (has(object.status) && has(object.status.phase) && object.status.phase == oldObject.status.phase)
+      message: A finished Workflow here stays finished. Run it again with argo resubmit, not argo retry.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

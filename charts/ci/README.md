@@ -190,9 +190,9 @@ gate는 commit이 통과하면 그 commit의 파일(`git archive`)과 SHA를 han
    - 그 Workflow의 commit은 태그 commit이거나, 같은 tree를 가진 commit(main에 그대로 들어간 PR head)입니다.
    - 태그 commit의 verify가 아직 없거나 실행 중이면 최대 70분 기다립니다.
    - 태그 commit의 verify가 모두 끝났는데 통과한 것이 없으면 바로 실패합니다. verify Workflow를 `argo retry`로 다시 실행한 뒤 이 Workflow를 다시 실행합니다.
-     릴리즈 Workflow는 `argo retry -n agent-release <Workflow>`나 `argo resubmit -n agent-release <Workflow>`로 다시 실행합니다.
-     `-p`(parameter)나 `--entrypoint` 없이 실행합니다. 둘 다 같은 template과 arguments로 다시 실행합니다.
-     policy `agent-release-workflows`는 `argo retry -p`(arguments 변경)와 `--entrypoint`를 거부합니다. `argo resubmit -p`는 거부되지 않지만 다른 태그의 릴리즈가 되므로 쓰지 않습니다.
+     릴리즈 Workflow는 `argo resubmit -n agent-release <Workflow>`로 다시 실행합니다. `-p`(parameter)나 `--entrypoint` 없이 실행합니다. 같은 template과 arguments로 새 Workflow를 만듭니다.
+     policy `agent-release-workflows`는 끝난 Workflow를 다시 실행하는 `argo retry`를 거부합니다. retry는 실패한 Pod를 같은 이름으로 다시 만들므로, 저장소 코드 Pod가 실패한 시도의 노드를 고르게 됩니다.
+     `--entrypoint`도 거부합니다. `argo resubmit -p`는 거부되지 않지만 다른 태그의 릴리즈가 되므로 쓰지 않습니다.
 
 **build:** gate가 넘긴 소스로 두 image를 `linux/arm64`로 build하고 `org.opencontainers.image.revision` label에 commit을 넣습니다.
 - application image(`.`)와 full Sandbox image(`sandbox`, `--target full`)를 만듭니다.
@@ -222,8 +222,10 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
   - 자격 증명이 없는 Pod는 node label `node-restriction.kubernetes.io/ci-release-run`을 자기 Pod 이름으로 고릅니다(nodeSelector `{{pod.name}}`).
     NodePool `ci-release`는 이 label을 `Exists`로 요구하므로 Karpenter는 그 값을 가진 새 노드를 만듭니다. 그 노드에 맞는 Pod는 그 Pod 하나뿐입니다.
     kubelet은 `node-restriction.kubernetes.io/` label을 쓸 수 없으므로(NodeRestriction), 저장소 코드가 root를 얻어도 다음 Pod를 자기 노드로 부르지 못합니다.
-    그래서 노드 하나는 평생 저장소 코드 Pod 하나만 실행합니다. 동시 실행과 순차 실행, Argo 재시도(새 Pod 이름) 모두 새 노드를 씁니다.
-    예외: 시작 전에 사라진 `Pending` Pod는 Argo가 같은 이름으로 다시 만듭니다. 같은 시도이고 그 노드에서 실행된 코드가 없으므로 같은 노드를 써도 됩니다.
+    그래서 노드 하나는 평생 저장소 코드 Pod 하나만 실행합니다. 동시 실행, 순차 실행, step의 `retryStrategy` 재시도(새 Pod 이름) 모두 새 노드를 씁니다.
+    `argo retry`는 실패한 Pod를 같은 이름으로 다시 만들므로 policy `agent-release-workflows`가 거부합니다. `argo resubmit`은 새 이름을 씁니다.
+    예외: Argo는 시작 전에 사라진 `Pending` Pod를 같은 이름으로 다시 만듭니다. 같은 시도이고 입력이 같으므로 같은 노드를 써도 됩니다.
+    kubelet은 자기 노드에 `karpenter.sh/do-not-disrupt` annotation을 달 수 있습니다. 쓴 노드가 남아도 다른 이름의 Pod는 그 노드에 맞지 않습니다.
   - 순서: terraform-env-opsp의 NodePool `ci-release` 변경(이 label의 `Exists` 요구, `consolidateAfter: 0s`)을 이 chart보다 먼저 적용합니다.
     반대 순서이면 Karpenter가 노드를 만들지 못해 build·update가 `Pending`으로 남습니다(실행되지 않는 쪽으로 실패합니다).
   - 비용: 저장소 코드 Pod마다 새 노드를 기다리고 image를 새로 받습니다. 쓴 노드는 다시 쓸 수 없으므로 `consolidateAfter: 0s`로 바로 지웁니다.

@@ -651,7 +651,7 @@ if workflows_policy:
     variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
     validations = [flat(v["expression"]) for v in spec["validations"]]
     check(f"{WORKFLOWS_POLICY}: a Workflow sets workflowTemplateRef by name and parameter arguments without a double brace; "
-          "an update keeps both and may only stop or suspend",
+          "an update keeps both and may only stop or suspend, and a finished Workflow stays finished",
           variables == {"spec": "has(object.spec) ? object.spec : {}", "fields": "request.operation == 'CREATE' ? "
                         "['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']"}
           and validations == ["variables.spec.all(k, k in variables.fields)",
@@ -663,7 +663,10 @@ if workflows_policy:
                                 && (!has(p.default) || (!p.default.contains('{{') && !p.default.contains('}}'))))"""),
                               flat("""request.operation == 'CREATE' || (variables.spec.workflowTemplateRef == oldObject.spec.workflowTemplateRef
                                 && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
-                                : !has(oldObject.spec.arguments)))""")])
+                                : !has(oldObject.spec.arguments)))"""),
+                              flat("""request.operation == 'CREATE' || !has(oldObject.status) || !has(oldObject.status.phase)
+                                || !(oldObject.status.phase in ['Succeeded', 'Failed', 'Error'])
+                                || (has(object.status) && has(object.status.phase) && object.status.phase == oldObject.status.phase)""")])
 # Role agent-release-secrets only in a SecretStore of the release namespace.
 stores_policy, bindings = one_policy(STORES_POLICY)
 check(f"{STORES_POLICY}: exists whatever the release mode, denies and fails closed",
