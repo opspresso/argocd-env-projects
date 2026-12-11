@@ -507,6 +507,22 @@ expect "verify Pods reach the API server on 443" 'cidr: 172.20.0.1/32' "$ci"
 while IFS= read -r line; do
   case "$line" in "ok   "*) pass "${line#ok   }" ;; *) fail "${line#FAIL }" ;; esac
 done < <(python3 scripts/ci_contract.py <<<"$ci" 2>&1 || true)
+# Each change below breaks one rule of the trust boundary; the contract must refuse it.
+contract_refuses() { fails "the contract refuses $1" "FAIL .*$2" python3 scripts/ci_contract.py <<<"$3"; }
+contract_refuses "a branch name without its filter" "cannot match a brace" "$(grep -v 'path: body.pull_request.head.ref' <<<"$ci")"
+contract_refuses "a branch name filter that admits braces" "cannot match a brace" \
+  "$(sed 's|"^\[A-Za-z0-9._/-\]{1,255}\$"|"^.+$"|' <<<"$ci")"
+contract_refuses "a pull request number without its filter" "cannot match a brace" "$(grep -v 'path: body.number' <<<"$ci")"
+contract_refuses "Sandbox Pods with other volume types" "emptyDir volumes only" \
+  "$(sed 's/object.spec.volumes.all(v, has(v.emptyDir))/true/' <<<"$ci")"
+contract_refuses "ServiceAccount tokens longer than an hour" "one hour at most" \
+  "$(sed 's/expirationSeconds <= 3600/expirationSeconds <= 86400/' <<<"$ci")"
+contract_refuses "ResourceQuotas of any name from the check" "sandbox-count only" \
+  "$(sed "s/|| object.metadata.name == 'sandbox-count'/|| true/" <<<"$ci")"
+contract_refuses "token Pods kept after they fail" "Pod deleted when it ends" \
+  "$(sed 's/strategy: OnPodCompletion/strategy: OnPodSuccess/' <<<"$ci")"
+contract_refuses "the Docker step on a shared NodePool" "on NodePool ci-docker" \
+  "$(sed 's|karpenter.sh/nodepool: ci-docker|karpenter.sh/nodepool: gha-runners|' <<<"$ci")"
 
 if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.

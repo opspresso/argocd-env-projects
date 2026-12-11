@@ -1,11 +1,13 @@
 {{- /*
 One Sensor per repository. The webhook payload is a hint: the Sensor passes only repo, sha, ref, event, pr and base, and
 the WorkflowTemplate checks them and re-derives every fact from git. Filter values are regular expressions; each is
-anchored. A pull request runs only from a branch of the repository itself: a fork's code gets no CI. The Workflow is
-created in the namespace of its WorkflowTemplate (ci.repoNamespace: docker.namespace for a repository with docker,
-else the release namespace) and carries workflowTemplateRef and arguments only. The controller's templateReferencing:
-Strict refuses identity and Pod fields (serviceAccountName, templates, podSpecPatch) in a Workflow, and ci-sensor is
-the only ServiceAccount that may create Workflows in those namespaces.
+anchored. Every payload field that becomes an argument has a filter of its own dependency, and no string filter admits
+a brace: the controller evaluates double-brace expressions in global parameters. A pull request runs only from a branch
+of the repository itself: a fork's code gets no CI. The Workflow is created in the namespace of its WorkflowTemplate
+(ci.repoNamespace: docker.namespace for a repository with docker, else the release namespace) and carries
+workflowTemplateRef and arguments only. The controller's templateReferencing: Strict refuses identity and Pod fields
+(serviceAccountName, templates, podSpecPatch) in a Workflow, and ci-sensor is the only ServiceAccount that may create
+Workflows in those namespaces.
 */}}
 {{- range .Values.repositories }}
 {{- $template := printf "%s-verify" .name }}
@@ -54,6 +56,10 @@ spec:
           # Only branches of the repository itself: a pull request from a fork runs no CI.
           - {path: body.pull_request.head.repo.full_name, type: string, value: [{{ $repo | quote }}]}
           - {path: body.pull_request.head.sha, type: string, value: ["^[0-9a-f]{40}$"]}
+          # The branch name becomes argument ref. Argo evaluates double-brace expressions in a global parameter again, so
+          # a name with braces could run an expression in the workflow controller; this pattern admits no brace.
+          - {path: body.pull_request.head.ref, type: string, value: ["^[A-Za-z0-9._/-]{1,255}$"]}
+          - {path: body.number, type: number, comparator: ">", value: ["0"]}
           - {path: body.pull_request.base.sha, type: string, value: ["^[0-9a-f]{40}$"]}
     # A push to main: verify the new head of main. A deleted branch has no commit to verify. The base is the previous
     # head of main (all zeros when the push created main).

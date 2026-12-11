@@ -7,6 +7,11 @@ import sys
 
 import yaml
 
+try:
+    import re._parser as sre_parse
+except ImportError:  # Python before 3.11
+    import sre_parse
+
 RELEASE = "agent-ci"
 docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
 failures = 0
@@ -43,6 +48,46 @@ def egress_ports(policy):
 
 def env(container):
     return {e["name"]: e.get("value") for e in container.get("env", [])}
+
+
+BRACES = {ord("{"), ord("}")}
+SAFE_CLASSES = {"CATEGORY_DIGIT", "CATEGORY_WORD"}
+
+
+def may_match_brace(items):
+    """Whether a parsed pattern can match { or }. Unknown elements count as a match."""
+    for op, av in items:
+        op = str(op)
+        if op == "AT":
+            continue
+        if op == "LITERAL":
+            if av in BRACES:
+                return True
+        elif op == "IN":
+            for item, value in av:
+                item = str(item)
+                if item == "NEGATE" or (item == "LITERAL" and value in BRACES) \
+                        or (item == "RANGE" and any(value[0] <= b <= value[1] for b in BRACES)) \
+                        or (item == "CATEGORY" and str(value) not in SAFE_CLASSES) \
+                        or item not in ("LITERAL", "RANGE", "CATEGORY"):
+                    return True
+        elif op in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            if may_match_brace(av[2]):
+                return True
+        elif op == "SUBPATTERN":
+            if may_match_brace(av[-1]):
+                return True
+        elif op == "BRANCH":
+            if any(may_match_brace(branch) for branch in av[1]):
+                return True
+        else:  # ANY, NOT_LITERAL, CATEGORY outside a class, and anything else
+            return True
+    return False
+
+
+def brace_free(pattern):
+    """An anchored pattern that cannot match { or }: Argo evaluates double-brace text in global parameters again."""
+    return pattern.startswith("^") and pattern.endswith("$") and not may_match_brace(sre_parse.parse(pattern))
 
 
 # The Sensors: anchored filters, and Workflows that only reference a template.
@@ -84,6 +129,13 @@ for sensor in sensors:
                    if parameters[int(p["dest"].split(".")[3])] in ("sha", "base")]
         check(f"{label}: sha and base come from fields filtered as full commit SHAs",
               len(commits) == 2 and all(c in full_sha for c in commits))
+        filters = {}
+        for f in dependency["filters"]["data"]:
+            filters.setdefault(f["path"], []).append(f)
+        check(f"{label}: every payload argument passes a filter of its dependency that cannot match a brace",
+              all(filters.get(p["src"]["dataKey"]) and all(
+                  (f["type"] == "string" and all(brace_free(v) for v in f["value"])) or f["type"] == "number"
+                  for f in filters[p["src"]["dataKey"]]) for p in k8s["parameters"]))
 
 # Identities. ci-sensor may only create Workflows, in every namespace that has Workflows.
 check("no ClusterRole or ClusterRoleBinding", not objects("ClusterRole") and not objects("ClusterRoleBinding"))
@@ -163,6 +215,21 @@ for policy in policies:
     check(f"{selector}: Sandbox Pods take no connections and reach DNS and the API server only",
           egress["podSelector"] == {} and egress["policyTypes"] == ["Ingress", "Egress"] and not egress.get("ingress")
           and egress_ports({"spec": egress}) == [("TCP", 53), ("TCP", 443), ("UDP", 53)])
+    # One policy covers Pods, ServiceAccount tokens and ResourceQuotas (AppProject ci allows this policy name only).
+    rules = sorted((tuple(r["resources"]), tuple(r["operations"])) for r in policy["spec"]["matchConstraints"]["resourceRules"])
+    check(f"{selector}: the policy covers Pods, ServiceAccount tokens and ResourceQuotas",
+          rules == [(("pods", "pods/ephemeralcontainers"), ("CREATE", "UPDATE")), (("resourcequotas",), ("CREATE",)),
+                    (("serviceaccounts/token",), ("CREATE",))])
+    validations = [v["expression"] for v in policy["spec"]["validations"]]
+    check(f"{selector}: the policy admits Pods with emptyDir volumes only",
+          "!variables.pod || !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir))" in validations)
+    check(f"{selector}: the policy admits ServiceAccount tokens of one hour at most",
+          "request.resource.resource != 'serviceaccounts' || (has(object.spec.expirationSeconds)"
+          " && object.spec.expirationSeconds <= 3600)" in validations)
+    check(f"{selector}: the policy lets ci-forge-kube create the ResourceQuota sandbox-count only",
+          all(f"request.resource.resource != 'resourcequotas' || request.userInfo.username != "
+              f"'system:serviceaccount:{n}:ci-forge-kube' || object.metadata.name == 'sandbox-count'" in validations
+              for n in docker))
     image = next(v["expression"] for v in policy["spec"]["variables"] if v["name"] == "image")
     settings = [c["data"] for c in objects("ConfigMap") if c["metadata"]["name"] == "ci-settings"]
     check(f"{selector}: the policy admits images of the scratch registry by digest only",
@@ -184,6 +251,9 @@ for policy in policies:
 
 # WorkflowTemplates.
 publishers = {"ci-forge-publish"}
+# The NodePool of the privileged Docker step (terraform-env-opsp 7-eks-shared ci-docker) and its taint: its nodes run
+# nothing else, so the step's way to node root reaches no credential of another step.
+DOCKER_POOL, DOCKER_TAINT = "ci-docker", "opspresso.com/ci-docker"
 for (ns, name), template in templates.items():
     spec = template["spec"]
     steps = [t for t in spec["templates"] if "container" in t]
@@ -204,10 +274,17 @@ for (ns, name), template in templates.items():
               all(k.startswith("checkout") for k in keys)
               and all(c["name"] in [i["name"] for i in t.get("initContainers", [])] for c in containers(t) if c["name"] in keys))
         privileged = [c["name"] for c in containers(t) if c.get("securityContext", {}).get("privileged")]
-        check(f"{name}/{t['name']}: privileged only as the dind sidecar, on the Docker NodePool of a Docker namespace",
+        tolerated = [x["key"] for x in t.get("tolerations", [])]
+        pool = t.get("nodeSelector", {}).get("karpenter.sh/nodepool")
+        check(f"{name}/{t['name']}: privileged only as the dind sidecar, on NodePool {DOCKER_POOL} of a Docker namespace",
               not privileged or (privileged == ["dind"] and [s["name"] for s in t.get("sidecars", [])] == ["dind"]
-                                 and ns != RELEASE and "karpenter.sh/nodepool" in t.get("nodeSelector", {})))
+                                 and ns != RELEASE and pool == DOCKER_POOL and tolerated == [DOCKER_TAINT]))
+        check(f"{name}/{t['name']}: only a privileged step runs on NodePool {DOCKER_POOL}",
+              bool(privileged) or (pool != DOCKER_POOL and DOCKER_TAINT not in tolerated))
     check(f"{name}: verify Pods carry the NetworkPolicy label", spec["podMetadata"]["labels"] == {"ci.opspresso.com/role": "verify"})
+    if any(t.get("automountServiceAccountToken") for t in spec["templates"]):
+        check(f"{name}: a step with a ServiceAccount token has its Pod deleted when it ends, failed or not",
+              spec.get("podGC") == {"strategy": "OnPodCompletion"})
     if spec.get("volumeClaimTemplates"):
         check(f"{name}: deletes its claims when the Workflow ends, failed or not",
               spec.get("volumeClaimGC") == {"strategy": "OnWorkflowCompletion"})

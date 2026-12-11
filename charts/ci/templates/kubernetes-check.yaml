@@ -62,9 +62,10 @@ subjects:
     name: controller
     namespace: {{ $ns }}
 ---
-# The check itself (ci-forge-kube): a short-lived token of controller, the quota sandbox-count that it creates, patches
-# and deletes, the Pod deletion of its disruption test, events for diagnostics, and the cleanup of its Jobs.
-# Creating a ResourceQuota can only add limits; ci-ceiling stays out of reach.
+# The check itself (ci-forge-kube): a token of controller (one hour at most, admission policy below), the quota
+# sandbox-count that it creates, patches and deletes, the Pod deletion of its disruption test, events for diagnostics,
+# and the cleanup of its Jobs. RBAC cannot name a resource on create; the admission policy limits the quotas it creates
+# to sandbox-count. ci-ceiling stays out of reach.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -171,9 +172,15 @@ spec:
       ports:
         - {protocol: TCP, port: 443}
 ---
-# RBAC cannot limit the Pod spec of a Job the check writes. This policy does, for every Pod created or changed here:
-# its own user namespace, the CI NodePool, the empty sandbox account without a token, and an image from the scratch
-# registry by digest. Pod Security baseline refuses privileged, host namespaces and host paths.
+# RBAC cannot limit what the check writes. This policy does, for every request of these kinds in this namespace. One
+# policy, because AppProject ci allows this name only; each validation passes the requests of other resources.
+# - Pods (created or changed): their own user namespace, the CI NodePool, the empty sandbox account without a token,
+#   emptyDir volumes only (an image volume would make the node pull any image with its credentials), and images from
+#   the scratch registry by digest. Pod Security baseline refuses privileged, host namespaces and host paths.
+# - ServiceAccount tokens: at most one hour. The check needs an unbound token of controller: a token can be bound only
+#   to a Pod or Secret of this namespace, the check runs in another namespace, and it may not create Secrets.
+# - ResourceQuotas that ci-forge-kube creates: sandbox-count only, which it may delete again. Another name could be a
+#   quota it cannot delete, such as pods: 0, that blocks every later check.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -189,34 +196,51 @@ spec:
         apiVersions: [v1]
         operations: [CREATE, UPDATE]
         resources: [pods, pods/ephemeralcontainers]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [serviceaccounts/token]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [resourcequotas]
   variables:
+    - name: pod
+      expression: "request.resource.resource == 'pods'"
     - name: image
       expression: "'{{ $image }}'"
   validations:
-    - expression: "has(object.spec.hostUsers) && object.spec.hostUsers == false"
+    - expression: "!variables.pod || (has(object.spec.hostUsers) && object.spec.hostUsers == false)"
       message: "Pods here run in their own user namespace (hostUsers: false)."
     - expression: >-
-        has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
-        && object.spec.nodeSelector['karpenter.sh/nodepool'] == '{{ .Values.kubernetesCheck.nodePool }}'
+        !variables.pod || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
+        && object.spec.nodeSelector['karpenter.sh/nodepool'] == '{{ .Values.kubernetesCheck.nodePool }}')
       message: "Pods here select nodeSelector karpenter.sh/nodepool: {{ .Values.kubernetesCheck.nodePool }}."
     - expression: >-
-        !has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
+        !variables.pod || !has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
         && t.key in ['agent-forge/workspace', 'node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'])
       message: "Pods here tolerate only the Sandbox taint agent-forge/workspace."
     - expression: >-
-        object.spec.serviceAccountName == 'sandbox' && has(object.spec.automountServiceAccountToken)
-        && object.spec.automountServiceAccountToken == false
+        !variables.pod || (object.spec.serviceAccountName == 'sandbox' && has(object.spec.automountServiceAccountToken)
+        && object.spec.automountServiceAccountToken == false)
       message: "Pods here run as ServiceAccount sandbox without a token."
+    - expression: "!variables.pod || !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir))"
+      message: "Pods here mount emptyDir volumes only."
     - expression: >-
-        !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources)
-        || v.projected.sources.all(s, !has(s.serviceAccountToken)))
-      message: "Pods here mount no ServiceAccount token."
-    - expression: >-
-        object.spec.containers.all(c, c.image.startsWith(variables.image))
+        !variables.pod || (object.spec.containers.all(c, c.image.startsWith(variables.image))
         && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, c.image.startsWith(variables.image)))
         && (!has(object.spec.ephemeralContainers)
-        || object.spec.ephemeralContainers.all(c, c.image.startsWith(variables.image)))
+        || object.spec.ephemeralContainers.all(c, c.image.startsWith(variables.image))))
       message: "Pods here run images from {{ $image }} only."
+    - expression: >-
+        request.resource.resource != 'serviceaccounts' || (has(object.spec.expirationSeconds)
+        && object.spec.expirationSeconds <= 3600)
+      message: "ServiceAccount tokens here expire within one hour."
+    - expression: >-
+        request.resource.resource != 'resourcequotas'
+        || request.userInfo.username != 'system:serviceaccount:{{ .Values.docker.namespace }}:ci-forge-kube'
+        || object.metadata.name == 'sandbox-count'
+      message: "ci-forge-kube creates only the ResourceQuota sandbox-count here."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

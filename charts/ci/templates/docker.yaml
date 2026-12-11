@@ -57,6 +57,11 @@ metadata:
   namespace: {{ $ns }}
 automountServiceAccountToken: false
 ---
+# The executor (wait container) token. Argo 4.1.6 mounts the executor's token only from this Secret
+# (<account>.service-account-token, workflow/controller/workflowpod.go setupServiceAccount); it has no projected,
+# expiring form. The token does not expire, so its only grant is Role ci-executor below: create and patch
+# workflowtaskresults in this namespace. Step containers do not mount it, and no Role here can read Secrets. The
+# runtime step can still read it through its privileged Docker daemon, which reaches the node (charts/ci README).
 apiVersion: v1
 kind: Secret
 metadata:

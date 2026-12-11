@@ -2,9 +2,10 @@
 # The Sensor agent-forge submits it for a pull request head and for a push to main. Steps and what they hold:
 # - checks: type check, lint, unit tests, build. Repository code; no credential.
 # - runtime: the Docker checks (PostgreSQL, Docker Sandboxes, the packaged app) against a Docker daemon of its own Pod
-#   (privileged dind sidecar on the gha-runners NodePool). Repository code, every Dockerfile RUN included; no AWS
-#   identity, no Kubernetes token. Only its checkout init containers mount the read-only deploy keys. It saves the
-#   command Sandbox image to the handoff volume.
+#   (privileged dind sidecar). Repository code, every Dockerfile RUN included; through the daemon it can gain root on
+#   its node, so it runs on NodePool ci-docker, whose nodes hold nothing else. No AWS identity, no Kubernetes token in
+#   its containers. Only its checkout init containers mount the read-only deploy keys. It saves the command Sandbox
+#   image to the handoff volume.
 # - publish: pushes that image to the scratch registry. The only step with AWS (ServiceAccount ci-forge-publish, Pod
 #   Identity); it runs pinned images and no repository code.
 # - kubernetes: the Kubernetes check of the Sandbox provider on eks-demo, in agent-ci-forge, with the token of
@@ -30,6 +31,11 @@ spec:
   ttlStrategy:
     secondsAfterSuccess: 604800
     secondsAfterFailure: 1209600
+  # Every Pod is deleted when it ends, failed ones too (the controller's default keeps a failed Pod until its Workflow
+  # goes). The ServiceAccount token of a Pod (ci-forge-kube in the kubernetes step) is bound to the Pod and stops
+  # working with it. Step output stays in Loki.
+  podGC:
+    strategy: OnPodCompletion
   # The merge gate selects Workflows by these labels (charts/ci README). In agent-ci-docker only ci-sensor creates
   # Workflows, and it sets only workflowTemplateRef and arguments.
   workflowMetadata:
@@ -72,8 +78,9 @@ spec:
         valueFrom:
           configMapKeyRef: {name: ci-settings, key: kubernetes-on-pull-request}
   # runtime writes the command Sandbox image here and publish reads it. One claim per run. It is deleted when the
-  # Workflow ends, failed runs included: the default (OnWorkflowSuccess) would keep it for the 14 days of a failed
-  # Workflow, and four such claims fill the agent-ci-docker quota.
+  # Workflow ends, failed runs included. Argo's own default (OnWorkflowSuccess) would keep it for the 14 days of a
+  # failed Workflow, and four such claims fill the agent-ci-docker quota; the template does not rely on the controller's
+  # workflowDefaults.
   volumeClaimGC:
     strategy: OnWorkflowCompletion
   volumeClaimTemplates:
@@ -207,12 +214,12 @@ spec:
         annotations:
           # A running check must not be stopped by node consolidation.
           karpenter.sh/do-not-disrupt: "true"
-      # The NodePool of privileged Docker daemons (terraform-env-demo 6-eks-node): a large disk, and a taint that keeps
-      # every other workload off.
+      # The NodePool of this step only (terraform-env-opsp 7-eks-shared ci-docker): a large disk, and a taint that no
+      # other Pod tolerates, so the node of this privileged daemon holds no credential of another step or workload.
       nodeSelector:
-        karpenter.sh/nodepool: gha-runners
+        karpenter.sh/nodepool: ci-docker
       tolerations:
-        - {key: opspresso.com/gha-runner, operator: Equal, value: "true", effect: NoSchedule}
+        - {key: opspresso.com/ci-docker, operator: Equal, value: "true", effect: NoSchedule}
       initContainers:
         - *checkout
         # The central Models contract fixture at the commit that agent-forge pins in scripts/fixtures/agent-models.ref.
@@ -385,6 +392,14 @@ spec:
             crane auth login "${REGISTRY%%/*}" --username AWS --password-stdin < /auth/password
             rm -f /auth/password
             image="$REGISTRY/agent-forge-sandbox:$TAG"
+            # The image must carry every layer itself. A layer with urls, or of a foreign or non-distributable media type,
+            # makes the node that runs the image fetch it from another address. docker save writes such layers in
+            # LayerSources of manifest.json, which crane push turns into urls. The runtime step runs repository code and
+            # can rewrite this archive, so the manifest in the registry is checked again after the push.
+            tar -xOf "$archive" manifest.json > /tmp/archive-manifest.json
+            if grep -Eq '"LayerSources"|"urls"|rootfs\.foreign\.|\.nondistributable\.' /tmp/archive-manifest.json; then
+              echo "the image archive has a layer that is not in the archive"; exit 1
+            fi
             digest=$(crane digest --tarball "$archive")
             # The tag is immutable; a retried step finds its own image.
             if existing=$(crane digest "$image" 2> /tmp/registry-error); then
@@ -395,6 +410,10 @@ spec:
             fi
             actual=$(crane digest "$image")
             [ "$actual" = "$digest" ] || { echo "pushed digest $actual differs from the archive's $digest"; exit 1; }
+            crane manifest "$REGISTRY/agent-forge-sandbox@$actual" > /tmp/pushed-manifest.json
+            if grep -Eq '"urls"|rootfs\.foreign\.|\.nondistributable\.' /tmp/pushed-manifest.json; then
+              echo "the pushed image has a layer that is not in the registry"; exit 1
+            fi
             printf '%s/agent-forge-sandbox@%s' "$REGISTRY" "$actual" > /out/image
             echo "Pushed $image ($actual)"
         env:
