@@ -103,8 +103,8 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   `ci-forge-publish` (Pod Identity push to the scratch registry) runs pinned images without a checkout. It pushes the archive to a registry inside
   its Pod first, and copies the image to the scratch registry only if the manifest that crane made has no `urls` and only `docker save` media
   types. `ci-forge-kube` (Role `ci-forge-check` in `kubernetesCheck.namespace`) holds the mutex of that namespace. A step that runs as an
-  account with a Role gets its token only from a projected volume (one hour at most) mounted at the in-cluster path in each container
-  but `checkout*`. Never use `automountServiceAccountToken: true`: Argo 4.1.6 writes the field into the Pod only when it is false, and the
+  account with a Role gets its token only from the projected volume `kube-api` (a one-hour token, the cluster CA and the namespace),
+  mounted read-only at the in-cluster path in each container but `checkout*`. Never use `automountServiceAccountToken: true`: Argo 4.1.6 writes the field into the Pod only when it is false, and the
   accounts' own false then mounts no token. A WorkflowTemplate with a token step deletes every Pod when it ends (`podGC: OnPodCompletion`).
   The executor token stays a Secret (Argo 4.1.6 has no projected form) whose only grant is `workflowtaskresults` create and patch. Admission policy `agent-ci-task-results` refuses a task result with `{{` or `}}`, or
   with an output artifact, in any Workflow namespace: Argo substitutes a task output in the next step's inputs again.
