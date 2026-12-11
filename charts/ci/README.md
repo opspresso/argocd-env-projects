@@ -177,7 +177,7 @@ gate와 build만 실행하고, image를 게시하거나 배포하지 않습니�
 
 | step | 실행하는 코드 | 자격 증명 | 노드 |
 | --- | --- | --- | --- |
-| `gate` | 없음(git, jq, kubectl) | `checkout` init container만 deploy key. 나머지 container는 `ci-release-gate` token(`agent-ci-docker`의 Workflow 읽기만) | CI NodePool이 아닌 arm64 노드 |
+| `gate` | 없음(git, jq, kubectl) | `checkout` init container만 deploy key. 나머지 container는 `ci-release-gate` token(`agent-ci-docker`의 Workflow 읽기만) | `core-2c` |
 | `build` | 태그 commit의 Dockerfile(`RUN` 포함) | 없음. ServiceAccount `ci-release-build`(Role 없음). deploy key·AWS 권한·Kubernetes token 없음 | `ci-release`(taint `opspresso.com/ci-release`) |
 
 gate는 commit이 통과하면 그 commit의 파일(`git archive`)과 SHA를 handoff claim에 씁니다. build는 GitHub에 접근하지 않고 이 claim에서 소스를 읽습니다.
@@ -220,8 +220,12 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
     자격 증명이 없는 Pod는 `ci-release-build`로 실행하고, ServiceAccount token과 image pull Secret이 없으며, volume은 emptyDir·claim·image와 executor token뿐입니다.
   - 자격 증명이 없는 Pod는 반드시 `ci-release`를 고릅니다. 그래서 저장소 코드는 다른 pool의 노드에서 실행되지 않습니다.
   - privileged container와 host network·PID·IPC는 자격 증명이 없는 Pod만 씁니다. hostPath는 어떤 Pod도 쓰지 않습니다.
-  - 그 밖의 Pod는 required node affinity로 `ci-release`·`ci-docker`·`ci-sandboxes`를 피합니다. 자격 증명을 가진 Pod는 저장소 코드가 실행된 노드에 가지 않습니다.
-    CI 노드의 kubelet은 자기 노드의 pool label을 바꿀 수 있으므로 실제 장벽은 taint입니다. 자격 증명을 가진 Pod는 CI taint를 허용하지 않습니다.
+  - 그 밖의 Pod는 required node affinity `karpenter.sh/nodepool In [core-2c]`로 NodePool `core-2c`에서만 실행하고, 그 taint `opspresso.com/tier`만 허용합니다.
+    `core-2c`는 플랫폼 서비스만 실행합니다(on-demand). 저장소 코드·CI·Runway tenant 앱(`general`)이 실행되는 노드에는 자격 증명을 가진 Pod가 가지 않습니다.
+    허용 목록(`In`)이므로 NodePool이 새로 생겨도 자격 증명을 가진 Pod는 그곳에 가지 않습니다.
+    CI 노드의 kubelet은 자기 노드의 pool label을 바꿀 수 있으므로 taint도 장벽입니다. 자격 증명을 가진 Pod는 CI taint를 허용하지 않습니다.
+  - 자격 증명을 가진 step은 request를 작게 둡니다(container마다 cpu 50m, memory 64Mi~128Mi). `core-2c`는 노드 2개까지 늘어납니다(NodePool `limits.nodes: 2`).
+    노드가 가득 차면 Karpenter가 두 번째 노드를 만들고, 두 노드가 모두 차면 Pod는 자리가 날 때까지 `Pending`으로 기다립니다.
   - executor token 외의 Secret volume은 그것이 필요한 ServiceAccount만 mount합니다. 지금은 `release-checkout-agent-forge`를 `ci-release-gate`만 mount합니다.
   - projected volume과 env로 Secret을 읽지 않습니다. 노드 이름으로 Pod를 배치하지 않고, ephemeral container를 붙이지 않습니다.
   - 이 namespace의 Role은 Secret을 읽지 않고, ClusterRole을 binding하지 않습니다(`scripts/ci_contract.py`).
@@ -269,9 +273,9 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
 
 | step | 실행하는 코드 | 자격 증명 | 노드 |
 | --- | --- | --- | --- |
-| `fetch` | 없음(git) | `checkout` init container만 읽기 전용 deploy key(`ci-release-fetch`) | CI NodePool 밖 |
+| `fetch` | 없음(git) | `checkout` init container만 읽기 전용 deploy key(`ci-release-fetch`) | `core-2c` |
 | `update` | main의 `pnpm install`, `pnpm update-sandbox` | 없음(`ci-release-build`) | `ci-release` |
-| `propose` | 없음(python, git) | GitHub App 키(`ci-release-propose`) | CI NodePool 밖 |
+| `propose` | 없음(python, git) | GitHub App 키(`ci-release-propose`) | `core-2c` |
 
 - `fetch`는 main을 claim `source`에 archive로 쓰고, `update`는 그 파일로 pin 파일(`sandbox/Dockerfile`, `docs/VALIDATION.md`)과 보고를 claim `pins`에 씁니다.
 - 두 claim은 `ci-release` 노드에 붙었던 적이 있으므로 `propose`는 그 내용을 그대로 믿지 않습니다.
@@ -352,7 +356,7 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
 - `post` container만 App 개인 키(`release-github-app`)를 mount하고, `read` container만 Kubernetes token(`kube-api`)을 mount합니다.
   `post`는 App JWT(5분)로 그 저장소 하나에 `statuses: write`만 가진 installation token을 받고, 게시한 뒤 실패해도 token을 폐기합니다.
   key와 token은 명령줄 인자와 로그에 나오지 않습니다.
-- 세 Pod 모두 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
+- `post`(App 키)는 `core-2c`에서만, EventSource와 Sensor는 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
   admission policy `agent-release-pods`는 App 개인 키를 `ci-status`에만 허용합니다.
 
 - Workflow `ci-status`는 성공하면 10분, 실패하면 3일(EventBus stream의 `maxAge`와 같음) 뒤 지워집니다.

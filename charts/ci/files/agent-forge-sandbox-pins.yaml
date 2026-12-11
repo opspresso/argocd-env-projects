@@ -82,13 +82,16 @@ spec:
       serviceAccountName: ci-release-fetch
       nodeSelector:
         kubernetes.io/arch: arm64
-      # A Pod with a credential never runs on a node where repository code ran (admission policy agent-release-pods).
-      affinity: &off-ci-nodes
+      # A Pod with a credential runs only on NodePool core-2c, which runs platform services only: no repository code,
+      # no CI and no Runway tenant app (admission policy agent-release-pods).
+      tolerations: &core-tolerations
+        - {key: opspresso.com/tier, operator: Equal, value: core, effect: NoSchedule}
+      affinity: &trusted-pool
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                  - {key: karpenter.sh/nodepool, operator: NotIn, values: [ci-release, ci-docker, ci-sandboxes]}
+                  - {key: karpenter.sh/nodepool, operator: In, values: [core-2c]}
       volumes:
         - name: work
           emptyDir: {}
@@ -183,7 +186,8 @@ spec:
       serviceAccountName: ci-release-propose
       nodeSelector:
         kubernetes.io/arch: arm64
-      affinity: *off-ci-nodes
+      tolerations: *core-tolerations
+      affinity: *trusted-pool
       volumes:
         - name: work
           emptyDir: {}
@@ -319,7 +323,7 @@ spec:
           - {name: GITHUB_APP_INSTALLATION_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: installation-id}}}
         securityContext: *unprivileged
         resources:
-          requests: {cpu: 100m, memory: 128Mi}
+          requests: {cpu: 50m, memory: 128Mi}
           limits: {memory: 512Mi}
         volumeMounts:
           - {name: work, mountPath: /work}

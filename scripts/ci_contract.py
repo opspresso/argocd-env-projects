@@ -357,9 +357,14 @@ POOLS["status"] = POOLS["pins"] = POOLS["release"]
 # agent-release-pods admits a Pod that may run on NodePool ci-release only as ci-release-build).
 NO_ROLE = {"verify": {"ci-verify"}, "release": {"ci-release", "ci-release-build"}, "status": set(),
            "pins": {"ci-release-fetch", "ci-release-build", "ci-release-propose"}}
-# Every release step but the build keeps off the CI NodePools, so no credential reaches a node where repository code ran.
+# The EventSource and Sensors of agent-ci keep off the CI NodePools.
 OFF_CI_NODES = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [
     {"key": "karpenter.sh/nodepool", "operator": "NotIn", "values": ["ci-release", "ci-docker", "ci-sandboxes"]}]}]}}}
+# Every release step but the repository code runs only on NodePool core-2c (platform services only: no repository code,
+# CI or Runway tenant app), an allowlist, and tolerates only its taint.
+TRUSTED_POOL = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [
+    {"key": "karpenter.sh/nodepool", "operator": "In", "values": ["core-2c"]}]}]}}}
+CORE_TOLERATIONS = [{"key": "opspresso.com/tier", "operator": "Equal", "value": "core", "effect": "NoSchedule"}]
 for (ns, name), template in templates.items():
     spec = template["spec"]
     kind = pipeline(template)
@@ -397,13 +402,14 @@ for (ns, name), template in templates.items():
             secret_env = [e for c in containers(t) for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})] + [
                 f for c in containers(t) for f in c.get("envFrom", []) if "secretRef" in f]
             check(f"{name}/{t['name']}: no container reads a Secret through env", not secret_env)
-            if t.get("tolerations") or pool:
+            if pool or any(x.get("key") != "opspresso.com/tier" for x in t.get("tolerations", [])):
                 check(f"{name}/{t['name']}: a step on NodePool ci-release runs as ci-release-build, with emptyDir and claim volumes only",
                       account == "ci-release-build" and pool == "ci-release" and not t.get("affinity")
                       and t["tolerations"] == [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
                       and all("emptyDir" in v or "claim" in v for v in mounted + [volumes[x["name"]] for x in t.get("volumes", [])]))
             else:
-                check(f"{name}/{t['name']}: keeps off the CI NodePools by required node affinity", t.get("affinity") == OFF_CI_NODES)
+                check(f"{name}/{t['name']}: runs only on NodePool core-2c by required node affinity, tolerating its taint only",
+                      t.get("affinity") == TRUSTED_POOL and t.get("tolerations") == CORE_TOLERATIONS)
         check(f"{name}/{t['name']}: only checkout init containers mount a deploy key",
               all(k.startswith("checkout") for k in keys)
               and all(c["name"] in [i["name"] for i in t.get("initContainers", [])] for c in containers(t) if c["name"] in keys))
@@ -560,10 +566,11 @@ if pods_policy:
             : (has(t.operator) && t.operator == 'Exists')))
             || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
             && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release')"""))
-    check(f"{POLICY}: every required node affinity term excludes ci-release, ci-docker and ci-sandboxes",
-          variables.get("offCiNodes", "").endswith(flat("""nodeSelectorTerms.all(term,
-            has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'NotIn'
-            && has(e.values) && ['ci-release', 'ci-docker', 'ci-sandboxes'].all(p, p in e.values)))""")))
+    check(f"{POLICY}: every required node affinity term allows NodePool core-2c only (In, an allowlist)",
+          variables.get("trustedPools") == "['core-2c']"
+          and variables.get("onTrustedPool", "").endswith(flat("""nodeSelectorTerms.all(term,
+            has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'In'
+            && has(e.values) && size(e.values) > 0 && e.values.all(p, p in variables.trustedPools)))""")))
     check(f"{POLICY}: a credential-free Pod runs as ci-release-build with emptyDir, claim and image volumes and the executor token, "
           "and no image pull Secret",
           variables.get("executorToken") == "'ci-release.service-account-token'" and variables.get("credentialFree") == flat("""
@@ -598,7 +605,7 @@ if pods_policy:
     validations = [flat(v["expression"]) for v in policy["spec"]["validations"]]
     check(f"{POLICY}: refuses a credential on ci-release, a credential Pod without the affinity, a Secret for another account, "
           "Secrets in projected volumes and env, placement by name and ephemeral containers", len(validations) == 10
-          and validations[:5] == ["!variables.mayRunOnCiNodes || variables.credentialFree", "variables.credentialFree || variables.offCiNodes",
+          and validations[:5] == ["!variables.mayRunOnCiNodes || variables.credentialFree", "variables.credentialFree || variables.onTrustedPool",
                                   "!variables.credentialFree || variables.onRelease", "!variables.hostAccess || variables.credentialFree",
                                   "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"]
           and validations[8:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",

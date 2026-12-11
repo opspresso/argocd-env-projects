@@ -142,7 +142,8 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   a CI node (it tolerates the taint of `ci-release`, `ci-docker` or `ci-sandboxes`, or every taint, or selects `ci-release`) is
   credential-free (`ci-release-build`, no token, no image pull Secret, only `emptyDir`, claim and image volumes and the executor
   token) and selects `ci-release`; only a credential-free Pod is privileged or uses the host network, PID or IPC; no Pod mounts a
-  host path; every other Pod has the required node affinity `karpenter.sh/nodepool NotIn [ci-release, ci-docker, ci-sandboxes]`;
+  host path; every other Pod has the required node affinity `karpenter.sh/nodepool In [core-2c]` (an allowlist: core-2c runs
+  platform services only, while `general` runs Runway tenant apps) and tolerates only the core taint `opspresso.com/tier`;
   a Secret volume goes only to the account in `secretReaders`; and no Pod reads a Secret through env or a projected volume, is
   placed by `nodeName`, or gets an ephemeral container. Policy `agent-release-workflows` keeps each Workflow there to
   `workflowTemplateRef` (name only) and `arguments` (parameters with `name`, `value` and `default` only and no double brace;
@@ -174,7 +175,7 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - CronWorkflow `agent-forge-sandbox-pins` (with the App, daily, `concurrencyPolicy: Forbid`) runs WorkflowTemplate
   `agent-forge-sandbox-pins`: `fetch` (`ci-release-fetch`, the read-only deploy key) archives main into claim `source`; `update`
   (`ci-release-build` on `ci-release`) runs `pnpm update-sandbox` and writes the pin files and its report to claim `pins`; `propose`
-  (`ci-release-propose`, the App key, off the CI NodePools) runs no repository code. Both claims were on a `ci-release` node, so
+  (`ci-release-propose`, the App key, on `core-2c`) runs no repository code. Both claims were on a `ci-release` node, so
   `propose` checks that the base commit is on main through the API and reads only fixed files that are regular, at most 1 MiB and
   UTF-8. It never drops a person's commit on the bump branch (`git push --force-with-lease`, and no change when a commit is not a bot's).
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`

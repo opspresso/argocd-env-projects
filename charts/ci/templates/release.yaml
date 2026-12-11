@@ -266,9 +266,10 @@ their node-scoped credentials. So:
 - A credential-free Pod selects NodePool ci-release, so repository code never runs on a node of another Pool.
 - Only a credential-free Pod may be privileged or use the host's network, PID or IPC namespace. No Pod mounts a host
   path.
-- Every other Pod keeps off the CI NodePools (ci-release, ci-docker, ci-sandboxes) by required node affinity, so no Pod
-  with a credential runs on a node where repository code ran. The kubelet of a CI node can change its own Pool label,
-  so the taints above are the barrier: a Pod with a credential tolerates none of them.
+- Every other Pod runs only on NodePool core-2c by required node affinity (karpenter.sh/nodepool In), an allowlist: no
+  Pod with a credential runs on a node where repository code, CI or a Runway tenant app runs (NodePool general runs
+  tenant apps). The kubelet of a CI node can change its own Pool label, so the taints above are the barrier as well: a
+  Pod with a credential tolerates none of them.
 - A Secret volume other than the executor token goes only to the ServiceAccount that needs it. No container reads a
   Secret through env. A Pod is never placed on a node by name, and gets no ephemeral container.
 The executor token's only grant is Role ci-executor: create and patch WorkflowTaskResults in this namespace, which
@@ -298,14 +299,17 @@ spec:
         : (has(t.operator) && t.operator == 'Exists')))
         || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
         && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release')
-    - name: offCiNodes
+    # The NodePools that run platform services only: no repository code, no CI and no Runway tenant app.
+    - name: trustedPools
+      expression: "['core-2c']"
+    - name: onTrustedPool
       expression: >-
         has(object.spec.affinity) && has(object.spec.affinity.nodeAffinity)
         && has(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution)
         && size(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms) > 0
         && object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms.all(term,
-        has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'NotIn'
-        && has(e.values) && ['ci-release', 'ci-docker', 'ci-sandboxes'].all(p, p in e.values)))
+        has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'In'
+        && has(e.values) && size(e.values) > 0 && e.values.all(p, p in variables.trustedPools)))
     - name: executorToken
       expression: "'ci-release.service-account-token'"
     # The Secrets of this namespace and the ServiceAccounts that may mount them.
@@ -334,8 +338,8 @@ spec:
       message: >-
         A Pod that may run on a CI node runs as ci-release-build, without a ServiceAccount token or an image pull Secret,
         with emptyDir, claim and image volumes and the executor token only.
-    - expression: "variables.credentialFree || variables.offCiNodes"
-      message: Every other Pod here keeps off NodePools ci-release, ci-docker and ci-sandboxes by required node affinity.
+    - expression: "variables.credentialFree || variables.onTrustedPool"
+      message: Every other Pod here runs only on NodePool core-2c by required node affinity (karpenter.sh/nodepool In).
     - expression: "!variables.credentialFree || variables.onRelease"
       message: A credential-free Pod here selects NodePool ci-release.
     - expression: "!variables.hostAccess || variables.credentialFree"

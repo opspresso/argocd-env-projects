@@ -745,7 +745,7 @@ contract_refuses "the deploy key in the pins update" "with emptyDir and claim vo
   "$(pins_step update 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
 contract_refuses "the App key in the pins fetch" "the App key reaches the propose container only" \
   "$(pins_step fetch 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}})')"
-contract_refuses "a pins propose that may run on a CI node" "keeps off the CI NodePools" "$(pins_step propose 't.pop("affinity")')"
+contract_refuses "a pins propose that may run on a CI node" "runs only on NodePool core-2c" "$(pins_step propose 't.pop("affinity")')"
 contract_refuses "a pins update that can change the source" "update reads the source and writes the pins" \
   "$(pins_step update 't["container"]["volumeMounts"][1].pop("readOnly")')"
 contract_refuses "the checkout key for the build too" "goes to the ServiceAccounts that need it" \
@@ -801,8 +801,14 @@ contract_refuses "the deploy key in the release build" "with emptyDir and claim 
   "$(change_steps 't["name"] == "build"' 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
 contract_refuses "a Secret in the env of a release step" "no container reads a Secret through env" \
   "$(change_steps 't["name"] == "gate"' 't["container"]["env"].append({"name": "K", "valueFrom": {"secretKeyRef": {"name": "release-checkout-agent-forge", "key": "key"}}})')"
-contract_refuses "a release gate that may run on a CI node" "keeps off the CI NodePools" \
+contract_refuses "a release gate that may run on a CI node" "runs only on NodePool core-2c" \
   "$(change_steps 't["name"] == "gate"' 't.pop("affinity")')"
+contract_refuses "a release gate on NodePool general, which runs tenant apps" "runs only on NodePool core-2c" \
+  "$(change_steps 't["name"] == "gate"' 't["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"][0]["values"] = ["core-2c", "general"]')"
+contract_refuses "a release gate that also tolerates the ci-docker taint" "a step on NodePool ci-release runs as ci-release-build" \
+  "$(change_steps 't["name"] == "gate"' 't["tolerations"].append({"key": "opspresso.com/ci-docker", "operator": "Exists"})')"
+contract_refuses "a release Pod policy that accepts a NotIn list again" "allows NodePool core-2c only" \
+  "$(sed "s/e.operator == 'In'/e.operator == 'NotIn'/" <<<"$ci")"
 contract_refuses "a RoleBinding for the release build" "no RoleBinding names ci-release-build" \
   "$(sed '/^  name: ci-executor$/,/^---/s/    name: ci-release$/    name: ci-release-build/' <<<"$ci")"
 contract_refuses "a Role that reads release Secrets" "no Role reads Secrets" \
@@ -811,8 +817,8 @@ contract_refuses "a release Pod policy that only warns" "agent-release-pods: den
   "$(sed '/^  policyName: agent-release-pods$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
 contract_refuses "a release Pod policy that ignores a toleration of every taint" "or every taint, or selects ci-release" \
   "$(sed "s/: (has(t.operator) \&\& t.operator == 'Exists')))/: false))/" <<<"$ci")"
-contract_refuses "a release Pod policy that admits credentials on ci-sandboxes nodes" "excludes ci-release, ci-docker and ci-sandboxes" \
-  "$(sed "s/\['ci-release', 'ci-docker', 'ci-sandboxes'\].all(p, p in e.values)/['ci-release', 'ci-docker'].all(p, p in e.values)/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits credentials on NodePool general" "allows NodePool core-2c only" \
+  "$(sed "s/expression: \"\['core-2c'\]\"/expression: \"['core-2c', 'general']\"/" <<<"$ci")"
 contract_refuses "a release Pod policy that admits ephemeral containers" "ephemeral containers" \
   "$(sed "/ephemeralcontainers'\"$/d" <<<"$ci")"
 contract_refuses "a release Pod policy that lets a credential-free Pod off ci-release" "placement by name and ephemeral containers" \

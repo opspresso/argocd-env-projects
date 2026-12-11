@@ -110,13 +110,16 @@ spec:
       serviceAccountName: ci-release-gate
       nodeSelector:
         kubernetes.io/arch: arm64
-      # A Pod with a credential never runs on a node where repository code ran (admission policy agent-release-pods).
+      # A Pod with a credential runs only on NodePool core-2c, which runs platform services only: no repository code,
+      # no CI and no Runway tenant app (admission policy agent-release-pods).
+      tolerations:
+        - {key: opspresso.com/tier, operator: Equal, value: core, effect: NoSchedule}
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                  - {key: karpenter.sh/nodepool, operator: NotIn, values: [ci-release, ci-docker, ci-sandboxes]}
+                  - {key: karpenter.sh/nodepool, operator: In, values: [core-2c]}
       volumes:
         - name: work
           emptyDir: {}
@@ -157,8 +160,9 @@ spec:
             capabilities:
               drop: [ALL]
           # The list holds every agent-forge verify Workflow of the last 14 days, about 130 KB each.
+          # Small: core-2c is one m7g.large that the platform services share.
           resources: &listing
-            requests: {cpu: 100m, memory: 256Mi}
+            requests: {cpu: 50m, memory: 128Mi}
             limits: {memory: 1Gi}
           volumeMounts:
             - {name: work, mountPath: /work}
