@@ -11,7 +11,9 @@
 #   node, so it runs on NodePool ci-release, which no other step may use. It holds no credential: ServiceAccount
 #   ci-release-build has no Role, and no Secret but the executor token reaches the Pod. It reads the source from the
 #   handoff claim, so it needs no deploy key.
-# Admission policy agent-release-pods enforces both placements (templates/release.yaml). Mode dry (charts/ci values
+# Admission policy agent-release-pods (templates/release.yaml) admits a credential-free Pod only on NodePool ci-release
+# and a Pod with a credential only off the CI NodePools; policy agent-release-workflows keeps a Workflow to the
+# template and its arguments, so no entrypoint skips the gate. Mode dry (charts/ci values
 # release.mode) has these two steps only: nothing is published or deployed. The build prints the values that the dry
 # run compares with the images that GitHub published for the same tag.
 # Parameters reach the steps as env only, never as part of a script. No step reads another step's output: the build

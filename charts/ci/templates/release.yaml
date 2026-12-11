@@ -9,7 +9,7 @@
 # The agent-forge release: Workflows of tagged main commits only (Sensor agent-forge-release), and the release
 # credentials. No pull request code runs here. The build step runs the tagged commit's Dockerfiles with a privileged
 # dind sidecar on NodePool ci-release and holds no credential; every other Pod keeps off the CI NodePools. Admission
-# policy agent-release-pods below enforces both. Argo CD keeps the namespace when the chart drops it.
+# policy agent-release-pods below enforces the placement of both. Argo CD keeps the namespace when the chart drops it.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -250,12 +250,16 @@ spec:
 The placement and credential rules of the Pods in the release namespace. The build Pod runs repository code with a
 privileged Docker daemon and can gain root on its node; node root reads every volume of the Pods on that node and
 their node-scoped credentials. So:
-- A Pod that may run on NodePool ci-release (it tolerates the taint opspresso.com/ci-release, or every taint, or
-  selects the pool) runs as ci-release-build, mounts no ServiceAccount token, and has no Secret but the executor token
-  ci-release.service-account-token (Argo 4.1.6 mounts it as volume exec-sa-token into the init and wait containers). Its
-  volumes are emptyDir, claims and images only.
+- A Pod that may run on a CI node (it tolerates the taint of NodePool ci-release, ci-docker or ci-sandboxes, or every
+  taint, or selects ci-release) is credential-free: it runs as ci-release-build, mounts no ServiceAccount token, has no
+  image pull Secret and no Secret but the executor token ci-release.service-account-token (Argo 4.1.6 mounts it as
+  volume exec-sa-token into the init and wait containers). Its volumes are emptyDir, claims and images only.
+- A credential-free Pod selects NodePool ci-release, so repository code never runs on a node of another Pool.
+- Only a credential-free Pod may be privileged or use the host's network, PID or IPC namespace. No Pod mounts a host
+  path.
 - Every other Pod keeps off the CI NodePools (ci-release, ci-docker, ci-sandboxes) by required node affinity, so no Pod
-  with a credential runs on a node where repository code ran.
+  with a credential runs on a node where repository code ran. The kubelet of a CI node can change its own Pool label,
+  so the taints above are the barrier: a Pod with a credential tolerates none of them.
 - A Secret volume other than the executor token goes only to the ServiceAccount that needs it. No container reads a
   Secret through env. A Pod is never placed on a node by name, and gets no ephemeral container.
 The executor token's only grant is Role ci-executor: create and patch WorkflowTaskResults in this namespace, which
@@ -278,9 +282,10 @@ spec:
         resources: [pods, pods/ephemeralcontainers]
         operations: [CREATE, UPDATE]
   variables:
-    - name: mayRunOnRelease
+    - name: mayRunOnCiNodes
       expression: >-
-        (has(object.spec.tolerations) && object.spec.tolerations.exists(t, has(t.key) ? t.key == 'opspresso.com/ci-release'
+        (has(object.spec.tolerations) && object.spec.tolerations.exists(t, has(t.key)
+        ? t.key in ['opspresso.com/ci-release', 'opspresso.com/ci-docker', 'agent-forge/workspace']
         : (has(t.operator) && t.operator == 'Exists')))
         || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
         && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release')
@@ -303,13 +308,31 @@ spec:
         && has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken
         && (!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || has(v.persistentVolumeClaim)
         || has(v.image) || (v.name == 'exec-sa-token' && has(v.secret) && v.secret.secretName == variables.executorToken)))
+        && (!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)
+    - name: onRelease
+      expression: >-
+        has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
+        && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release'
+    - name: hostAccess
+      expression: >-
+        (has(object.spec.hostNetwork) && object.spec.hostNetwork) || (has(object.spec.hostPID) && object.spec.hostPID)
+        || (has(object.spec.hostIPC) && object.spec.hostIPC)
+        || object.spec.containers.exists(c, has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged)
+        || (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext)
+        && has(c.securityContext.privileged) && c.securityContext.privileged))
   validations:
-    - expression: "!variables.mayRunOnRelease || variables.credentialFree"
+    - expression: "!variables.mayRunOnCiNodes || variables.credentialFree"
       message: >-
-        A Pod that may run on NodePool ci-release runs as ci-release-build, without a ServiceAccount token, with emptyDir,
-        claim and image volumes and the executor token only.
+        A Pod that may run on a CI node runs as ci-release-build, without a ServiceAccount token or an image pull Secret,
+        with emptyDir, claim and image volumes and the executor token only.
     - expression: "variables.credentialFree || variables.offCiNodes"
       message: Every other Pod here keeps off NodePools ci-release, ci-docker and ci-sandboxes by required node affinity.
+    - expression: "!variables.credentialFree || variables.onRelease"
+      message: A credential-free Pod here selects NodePool ci-release.
+    - expression: "!variables.hostAccess || variables.credentialFree"
+      message: Only a credential-free Pod here is privileged or uses the host's network, PID or IPC namespace.
+    - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+      message: No Pod here mounts a host path.
     - expression: >-
         !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.secret) || v.secret.secretName == variables.executorToken
         || (v.secret.secretName in variables.secretReaders && has(object.spec.serviceAccountName)
@@ -336,6 +359,96 @@ metadata:
   name: agent-release-pods
 spec:
   policyName: agent-release-pods
+  validationActions: [Deny]
+---
+{{- /*
+A release Workflow runs a reviewed WorkflowTemplate with arguments only. Another spec field could skip the gate
+(entrypoint) or replace the steps, the identity or the Pod. A change may only stop or suspend a Workflow.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-release-workflows
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+    resourceRules:
+      - apiGroups: [argoproj.io]
+        apiVersions: ["*"]
+        resources: [workflows]
+        operations: [CREATE, UPDATE]
+  variables:
+    - name: spec
+      expression: "has(object.spec) ? object.spec : {}"
+    - name: fields
+      expression: "request.operation == 'CREATE' ? ['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']"
+  validations:
+    - expression: "variables.spec.all(k, k in variables.fields)"
+      messageExpression: "'A Workflow here sets only spec.workflowTemplateRef and spec.arguments, not: ' + variables.spec.filter(k, !(k in variables.fields)).join(', ')"
+    - expression: "has(variables.spec.workflowTemplateRef) && variables.spec.workflowTemplateRef.all(k, k == 'name')"
+      message: A Workflow here references a WorkflowTemplate of this namespace by name.
+    - expression: >-
+        request.operation == 'CREATE' || (variables.spec.workflowTemplateRef == oldObject.spec.workflowTemplateRef
+        && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
+        : !has(oldObject.spec.arguments)))
+      message: A Workflow here keeps its template and arguments.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-release-workflows
+spec:
+  policyName: agent-release-workflows
+  validationActions: [Deny]
+---
+{{- /*
+Role agent-release-secrets trusts the External Secrets controller, which serves every SecretStore of the cluster, so
+the trust cannot tell stores apart. This policy admits a store that names the role (as its role or an additional role)
+only as a SecretStore of the release namespace: never as a ClusterSecretStore or a store of another namespace, and
+never in a generator. The match is wide: any role ARN, in any partition or path, whose name is agent-release-secrets.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-release-secret-stores
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [external-secrets.io]
+        apiVersions: ["*"]
+        resources: [secretstores, clustersecretstores]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [generators.external-secrets.io]
+        apiVersions: ["*"]
+        resources: ["*"]
+        operations: [CREATE, UPDATE]
+  variables:
+    - name: aws
+      expression: "has(object.spec.provider) && has(object.spec.provider.aws) ? object.spec.provider.aws : {}"
+    - name: roles
+      expression: >-
+        (has(variables.aws.role) ? [variables.aws.role] : [])
+        + (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : [])
+        + (has(object.spec.role) && type(object.spec.role) == string ? [object.spec.role] : [])
+    - name: releaseRole
+      expression: >-
+        variables.roles.exists(r, r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$'))
+  validations:
+    - expression: >-
+        !variables.releaseRole || (request.kind.group == 'external-secrets.io' && request.kind.kind == 'SecretStore'
+        && request.namespace == '{{ $ns }}')
+      message: Role agent-release-secrets is valid only in a SecretStore of namespace {{ $ns }}.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-release-secret-stores
+spec:
+  policyName: agent-release-secret-stores
   validationActions: [Deny]
 ---
 {{- /*

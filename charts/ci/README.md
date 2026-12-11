@@ -207,35 +207,43 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
 
 **격리:**
 - namespace `agent-release`에서는 PR 코드를 실행하지 않습니다. Workflow는 `ci-sensor`만 만들고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
+  admission policy `agent-release-workflows`는 이 namespace의 Workflow가 `spec.workflowTemplateRef`(이름만)와 `spec.arguments`만 갖게 합니다.
+  `entrypoint`로 gate를 건너뛸 수 없습니다. 변경은 `shutdown`·`suspend`만 허용하고, template과 arguments는 바꿀 수 없습니다.
 - `build`는 privileged dind로 노드 root를 얻을 수 있습니다. 노드 root는 그 노드에 있는 Pod의 volume과 노드 자격 증명을 읽을 수 있습니다.
   PR 코드가 노드 root를 얻을 수 있는 `ci-docker`에서는 release image를 build하지 않습니다.
-- admission policy `agent-release-pods`가 이 namespace의 Pod를 다음과 같이 제한합니다. k3s v1.37.3에서 Argo v4.1.6이 만든 gate·build Pod가 허용되고, 아래 규칙을 하나씩 어긴 Pod 14개가 거부되는 것을 확인했습니다.
-  - `ci-release`에서 실행될 수 있는 Pod는 taint를 허용하거나, 모든 taint를 허용하거나, 그 pool을 고른 Pod입니다. 이 Pod는 `ci-release-build`로 실행합니다. ServiceAccount token은 없고, volume은 emptyDir·claim·image와 executor token뿐입니다.
+- admission policy `agent-release-pods`가 이 namespace의 Pod를 다음과 같이 제한합니다. k3s v1.37.3에서 Argo v4.1.6이 만든 gate·build Pod가 허용되고, 규칙을 하나씩 어긴 Pod가 거부되는 것을 확인했습니다.
+  - CI 노드에서 실행될 수 있는 Pod는 자격 증명이 없어야 합니다. 이런 Pod는 NodePool `ci-release`·`ci-docker`·`ci-sandboxes`의 taint(`opspresso.com/ci-release`, `opspresso.com/ci-docker`, `agent-forge/workspace`)나 모든 taint를 허용하거나, `ci-release`를 고른 Pod입니다.
+    자격 증명이 없는 Pod는 `ci-release-build`로 실행하고, ServiceAccount token과 image pull Secret이 없으며, volume은 emptyDir·claim·image와 executor token뿐입니다.
+  - 자격 증명이 없는 Pod는 반드시 `ci-release`를 고릅니다. 그래서 저장소 코드는 다른 pool의 노드에서 실행되지 않습니다.
+  - privileged container와 host network·PID·IPC는 자격 증명이 없는 Pod만 씁니다. hostPath는 어떤 Pod도 쓰지 않습니다.
   - 그 밖의 Pod는 required node affinity로 `ci-release`·`ci-docker`·`ci-sandboxes`를 피합니다. 자격 증명을 가진 Pod는 저장소 코드가 실행된 노드에 가지 않습니다.
+    CI 노드의 kubelet은 자기 노드의 pool label을 바꿀 수 있으므로 실제 장벽은 taint입니다. 자격 증명을 가진 Pod는 CI taint를 허용하지 않습니다.
   - executor token 외의 Secret volume은 그것이 필요한 ServiceAccount만 mount합니다. 지금은 `release-checkout-agent-forge`를 `ci-release-gate`만 mount합니다.
   - projected volume과 env로 Secret을 읽지 않습니다. 노드 이름으로 Pod를 배치하지 않고, ephemeral container를 붙이지 않습니다.
   - 이 namespace의 Role은 Secret을 읽지 않고, ClusterRole을 binding하지 않습니다(`scripts/ci_contract.py`).
 - executor token(`ci-release.service-account-token`)은 Argo 4.1.6이 build Pod의 init·wait container에도 mount합니다. 이 token의 권한은 이 namespace의 WorkflowTaskResult create·patch뿐입니다.
   - `ci-release` 노드의 root는 이 token으로 어떤 릴리즈 Workflow의 step 결과든 바꿔 보고할 수 있습니다. policy `agent-ci-task-results`는 그 결과의 `{{`·`}}`와 output artifact를 거부합니다.
   - 그래서 step 출력을 읽는 step은 없습니다. 모든 step은 태그를 Workflow parameter에서 받고, build는 gate가 claim에 쓴 소스와 commit을 씁니다. build는 자기 image를 어차피 제어합니다.
-- 자격 증명은 SecretStore `agent-release`로만 읽습니다. 이 store는 역할 `agent-release-secrets`로 Secrets Manager `/agent-release/*`만 읽습니다.
+- 자격 증명은 SecretStore `agent-release`로만 읽습니다. 이 store는 역할 `agent-release-secrets`로 Secrets Manager `/agent-release/checkout-agent-forge`만 읽습니다(terraform-env-opsp).
   ClusterSecretStore `secrets-manager`는 이 namespace를 허용하지 않습니다. 이 경로는 그 store의 `/k8s/*` 밖에 있습니다.
 - **trust의 한계:** 역할 `agent-release-secrets`의 trust는 External Secrets controller의 역할(`pod-role--external-secrets`)입니다. 그래서 trust는 SecretStore를 구분하지 못합니다.
-  controller가 처리하는 어느 namespace의 SecretStore든 이 역할을 지정할 수 있습니다. 이를 막는 것은 다음 두 가지입니다.
-  - SecretStore는 Argo CD만 만듭니다. AppProject `ci`가 SecretStore를 허용하는 namespace는 이 chart의 namespace뿐입니다.
-  - `scripts/ci_contract.py`가 SecretStore를 `agent-release`에만 두는지 검사합니다. 클러스터의 admission policy는 이를 강제하지 않습니다.
+  controller가 처리하는 어느 namespace의 SecretStore든 이 역할을 지정할 수 있습니다.
+  - SecretStore·ClusterSecretStore를 만들 수 있는 주체는 여럿입니다. Argo CD의 다른 AppProject(`apps`, `addons`, `default`는 모든 namespace·종류, `projects`는 `app-*`의 namespaced 종류), applications를 만들고 sync할 수 있는 Argo CD local account `mcp`, cluster admin이 그렇습니다. 모두 이미 cluster-admin 수준이거나 이 chart를 바꿀 수 있는 주체입니다.
+  - admission policy `agent-release-secret-stores`가 이 역할을 지정하는 store를 `agent-release`의 SecretStore로만 허용합니다. ClusterSecretStore, 다른 namespace의 SecretStore, 이 역할을 지정하는 External Secrets generator는 거부합니다. role과 `additionalRoles`를 모두 봅니다.
+  - `scripts/ci_contract.py`도 이 chart가 SecretStore를 `agent-release`에만 두는지 검사합니다.
 - 이 namespace의 checkout key는 `agent-ci-docker`의 key와 다른 읽기 전용 deploy key입니다(`/agent-release/checkout-agent-forge`).
 
 **배포 조건:** 릴리즈는 `release.registry`가 있을 때만 렌더링됩니다. argocd-env-addons가 AppProject `ci`의 `agent-release` 허용과 함께 이 값을 넘깁니다.
-그 전에는 이 chart가 `agent-release`의 리소스를 만들지 않습니다. AppProject `ci`는 policy `agent-release-pods`도 이름으로 허용해야 합니다. 허용하지 않으면 동기화가 실패합니다.
+그 전에는 이 chart가 `agent-release`의 리소스를 만들지 않습니다. AppProject `ci`는 policy `agent-release-pods`·`agent-release-workflows`·`agent-release-secret-stores`와 그 binding도 이름으로 허용해야 합니다. 허용하지 않으면 동기화가 실패합니다.
 dry 실행 전에 terraform-env-opsp `demo/7-eks-shared`(역할 `agent-release-secrets`, NodePool `ci-release`)와 terraform-env-demo `demo/4-role`(External Secrets의 assume 허용)을 apply하고, checkout key를 Secrets Manager에 저장합니다.
 
-**자격 증명 만들기:** 관리자가 `scripts/agent-release-keys.sh <GitHub App .pem>`을 한 번 실행합니다.
-- 필요 조건: 계정 396608815058의 AWS 자격 증명, opspresso/agent-forge와 opspresso/argocd-env-apps의 admin 권한이 있는 `gh`.
-- 만드는 것: Secrets Manager `/agent-release/github-app-key`(App 개인 키), `/agent-release/checkout-agent-forge`(agent-forge 읽기 전용 deploy key), `/agent-release/gitops-argocd-env-apps`(argocd-env-apps 쓰기 deploy key). deploy key의 공개 키는 각 저장소에 등록합니다.
+**자격 증명 만들기:** 관리자가 `scripts/agent-release-keys.sh`를 한 번 실행합니다.
+- 필요 조건: 계정 396608815058의 AWS 자격 증명, opspresso/agent-forge의 admin 권한이 있는 `gh`.
+- 만드는 것: Secrets Manager `/agent-release/checkout-agent-forge`(agent-forge 읽기 전용 deploy key). 공개 키는 agent-forge의 deploy key로 등록합니다.
+- dry 실행에 필요한 것은 이 key뿐입니다. 역할 `agent-release-secrets`도 이 secret 하나만 읽습니다.
+  GitHub App 키와 argocd-env-apps 키는 그것을 쓰는 step과 함께, secret마다 다른 역할로 추가합니다.
 - 개인 키는 출력하지 않고 명령줄 인자로도 넘기지 않습니다. 같은 이름의 secret이나 deploy key가 이미 있으면 아무것도 만들지 않고 멈춥니다.
 - 값은 기본 key `aws/secretsmanager`로 암호화합니다. 역할 `agent-release-secrets`에는 다른 KMS key 권한이 없습니다.
-- 실행 후 내려받은 `.pem` 파일을 지웁니다.
 
 **남은 단계:** `publish`(prod ECR), `deploy`(argocd-env-apps), `verify-prod`, GitHub Release는 다음 변경에서 추가합니다.
 `release.mode: publish`는 그 변경과 dry 실행 한 번이 더 성공한 뒤 켭니다.

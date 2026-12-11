@@ -247,7 +247,10 @@ for (_, name), template in templates.items():
 
 # The Kubernetes check namespace: who holds what, and the admission policy that bounds the Pods.
 POLICY = "agent-release-pods"
-policies = [p for p in objects("ValidatingAdmissionPolicy") if p["metadata"]["name"] not in (TASK_RESULTS, POLICY)]
+WORKFLOWS_POLICY = "agent-release-workflows"
+STORES_POLICY = "agent-release-secret-stores"
+policies = [p for p in objects("ValidatingAdmissionPolicy")
+            if p["metadata"]["name"] not in (TASK_RESULTS, POLICY, WORKFLOWS_POLICY, STORES_POLICY)]
 for policy in policies:
     selector = policy["spec"]["matchConstraints"]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
     bindings = [b for b in objects("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == policy["metadata"]["name"]]
@@ -488,9 +491,11 @@ if pods_policy:
         return " ".join(x.split())
 
     variables = {v["name"]: flat(v["expression"]) for v in policy["spec"]["variables"]}
-    check(f"{POLICY}: a Pod that tolerates opspresso.com/ci-release or every taint, or selects the pool, may run there",
-          variables.get("mayRunOnRelease") == flat("""
-            (has(object.spec.tolerations) && object.spec.tolerations.exists(t, has(t.key) ? t.key == 'opspresso.com/ci-release'
+    check(f"{POLICY}: a Pod that tolerates a CI taint (ci-release, ci-docker, ci-sandboxes) or every taint, or selects ci-release, "
+          "may run on a CI node",
+          variables.get("mayRunOnCiNodes") == flat("""
+            (has(object.spec.tolerations) && object.spec.tolerations.exists(t, has(t.key)
+            ? t.key in ['opspresso.com/ci-release', 'opspresso.com/ci-docker', 'agent-forge/workspace']
             : (has(t.operator) && t.operator == 'Exists')))
             || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
             && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release')"""))
@@ -498,24 +503,98 @@ if pods_policy:
           variables.get("offCiNodes", "").endswith(flat("""nodeSelectorTerms.all(term,
             has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'NotIn'
             && has(e.values) && ['ci-release', 'ci-docker', 'ci-sandboxes'].all(p, p in e.values)))""")))
-    check(f"{POLICY}: a credential-free Pod runs as ci-release-build with emptyDir, claim and image volumes and the executor token",
+    check(f"{POLICY}: a credential-free Pod runs as ci-release-build with emptyDir, claim and image volumes and the executor token, "
+          "and no image pull Secret",
           variables.get("executorToken") == "'ci-release.service-account-token'" and variables.get("credentialFree") == flat("""
             has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-build'
             && has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken
             && (!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || has(v.persistentVolumeClaim)
-            || has(v.image) || (v.name == 'exec-sa-token' && has(v.secret) && v.secret.secretName == variables.executorToken)))"""))
+            || has(v.image) || (v.name == 'exec-sa-token' && has(v.secret) && v.secret.secretName == variables.executorToken)))
+            && (!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)"""))
+    check(f"{POLICY}: a Pod on ci-release selects it, and host access is privileged containers or the host network, PID or IPC",
+          variables.get("onRelease") == flat("""
+            has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
+            && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release'""")
+          and variables.get("hostAccess") == flat("""
+            (has(object.spec.hostNetwork) && object.spec.hostNetwork) || (has(object.spec.hostPID) && object.spec.hostPID)
+            || (has(object.spec.hostIPC) && object.spec.hostIPC)
+            || object.spec.containers.exists(c, has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged)
+            || (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext)
+            && has(c.securityContext.privileged) && c.securityContext.privileged))"""))
     secrets = [es["spec"]["target"]["name"] for es in objects("ExternalSecret") if namespace(es) in release_namespaces]
     check(f"{POLICY}: each Secret of the namespace goes to the ServiceAccounts that need it, and none to the build",
           variables.get("secretReaders", "").startswith("{") and all(f"'{x}'" in variables["secretReaders"] for x in secrets)
           and "ci-release-build" not in variables["secretReaders"])
     validations = [flat(v["expression"]) for v in policy["spec"]["validations"]]
     check(f"{POLICY}: refuses a credential on ci-release, a credential Pod without the affinity, a Secret for another account, "
-          "Secrets in projected volumes and env, placement by name and ephemeral containers", len(validations) == 7
-          and validations[:2] == ["!variables.mayRunOnRelease || variables.credentialFree", "variables.credentialFree || variables.offCiNodes"]
-          and validations[5:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",
+          "Secrets in projected volumes and env, placement by name and ephemeral containers", len(validations) == 10
+          and validations[:5] == ["!variables.mayRunOnCiNodes || variables.credentialFree", "variables.credentialFree || variables.offCiNodes",
+                                  "!variables.credentialFree || variables.onRelease", "!variables.hostAccess || variables.credentialFree",
+                                  "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"]
+          and validations[8:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",
                                   "!has(request.subResource) || request.subResource != 'ephemeralcontainers'"]
-          and "variables.secretReaders[v.secret.secretName]" in validations[2] and "!has(x.secret)" in validations[3]
-          and "secretKeyRef" in validations[4] and "secretRef" in validations[4])
+          and "variables.secretReaders[v.secret.secretName]" in validations[5] and "!has(x.secret)" in validations[6]
+          and "secretKeyRef" in validations[7] and "secretRef" in validations[7])
+
+
+def one_policy(name):
+    found = [p for p in objects("ValidatingAdmissionPolicy") if p["metadata"]["name"] == name]
+    bindings = [b for b in objects("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == name]
+    return (found[0] if found else None), bindings
+
+
+# A release Workflow runs its template with arguments only: no entrypoint skips the gate.
+workflows_policy, bindings = one_policy(WORKFLOWS_POLICY)
+check(f"{WORKFLOWS_POLICY}: exists with the release, denies and fails closed",
+      (workflows_policy is not None) == bool(release_namespaces) and (workflows_policy is None or (
+          workflows_policy["spec"]["failurePolicy"] == "Fail" and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]]
+          and not any(b["spec"].get("matchResources") for b in bindings))))
+if workflows_policy:
+    spec = workflows_policy["spec"]
+    flat = lambda x: " ".join(x.split())
+    check(f"{WORKFLOWS_POLICY}: covers every create and update of a Workflow in the release namespace",
+          spec["matchConstraints"] == {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": sorted(release_namespaces)[0]}},
+                                       "resourceRules": [{"apiGroups": ["argoproj.io"], "apiVersions": ["*"], "resources": ["workflows"],
+                                                          "operations": ["CREATE", "UPDATE"]}]}
+          and not spec.get("matchConditions"))
+    variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
+    validations = [flat(v["expression"]) for v in spec["validations"]]
+    check(f"{WORKFLOWS_POLICY}: a Workflow sets workflowTemplateRef by name and arguments; an update keeps both and may only stop or suspend",
+          variables == {"spec": "has(object.spec) ? object.spec : {}", "fields": "request.operation == 'CREATE' ? "
+                        "['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']"}
+          and validations == ["variables.spec.all(k, k in variables.fields)",
+                              "has(variables.spec.workflowTemplateRef) && variables.spec.workflowTemplateRef.all(k, k == 'name')",
+                              flat("""request.operation == 'CREATE' || (variables.spec.workflowTemplateRef == oldObject.spec.workflowTemplateRef
+                                && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
+                                : !has(oldObject.spec.arguments)))""")])
+# Role agent-release-secrets only in a SecretStore of the release namespace.
+stores_policy, bindings = one_policy(STORES_POLICY)
+check(f"{STORES_POLICY}: exists with the release, denies and fails closed",
+      (stores_policy is not None) == bool(release_namespaces) and (stores_policy is None or (
+          stores_policy["spec"]["failurePolicy"] == "Fail" and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]]
+          and not any(b["spec"].get("matchResources") for b in bindings))))
+if stores_policy:
+    spec = stores_policy["spec"]
+    flat = lambda x: " ".join(x.split())
+    check(f"{STORES_POLICY}: covers every store and generator in every namespace",
+          spec["matchConstraints"] == {"resourceRules": [
+              {"apiGroups": ["external-secrets.io"], "apiVersions": ["*"], "resources": ["secretstores", "clustersecretstores"],
+               "operations": ["CREATE", "UPDATE"]},
+              {"apiGroups": ["generators.external-secrets.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE", "UPDATE"]}]}
+          and not spec.get("matchConditions"))
+    variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
+    check(f"{STORES_POLICY}: finds the role as role, additional role or generator role, by name in any partition or path",
+          variables.get("roles") == flat("""(has(variables.aws.role) ? [variables.aws.role] : [])
+            + (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : [])
+            + (has(object.spec.role) && type(object.spec.role) == string ? [object.spec.role] : [])""")
+          and variables.get("releaseRole") == flat(r"""variables.roles.exists(r,
+            r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$'))"""))
+    check(f"{STORES_POLICY}: admits the role only in a SecretStore of the release namespace",
+          [flat(v["expression"]) for v in spec["validations"]] == [flat(f"""!variables.releaseRole || (request.kind.group == 'external-secrets.io'
+            && request.kind.kind == 'SecretStore' && request.namespace == '{sorted(release_namespaces)[0]}')""")])
+check("no ServiceAccount or template of the release namespace has an image pull Secret", not any(
+    a.get("imagePullSecrets") for a in objects("ServiceAccount") if namespace(a) in release_namespaces) and not any(
+    "imagePullSecrets" in json.dumps(t) for (ns, _), t in templates.items() if ns in release_namespaces))
 gate_roles = [r for r in objects("Role") if r["metadata"]["name"] == "ci-release-gate"]
 check("the release gate only reads the Workflows of the verify namespaces",
       sorted(namespace(r) for r in gate_roles) == sorted(verify_namespaces - {RELEASE}) if release_namespaces else not gate_roles)

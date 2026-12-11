@@ -739,12 +739,38 @@ contract_refuses "a Role that reads release Secrets" "no Role reads Secrets" \
   "$(sed '/^  name: ci-executor$/,/^---/s/resources: \[workflowtaskresults\]/resources: [workflowtaskresults, secrets]/' <<<"$ci")"
 contract_refuses "a release Pod policy that only warns" "agent-release-pods: denies, and fails closed" \
   "$(sed '/^  policyName: agent-release-pods$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
-contract_refuses "a release Pod policy that ignores a toleration of every taint" "tolerates opspresso.com/ci-release or every taint" \
+contract_refuses "a release Pod policy that ignores a toleration of every taint" "or every taint, or selects ci-release" \
   "$(sed "s/: (has(t.operator) \&\& t.operator == 'Exists')))/: false))/" <<<"$ci")"
 contract_refuses "a release Pod policy that admits credentials on ci-sandboxes nodes" "excludes ci-release, ci-docker and ci-sandboxes" \
   "$(sed "s/\['ci-release', 'ci-docker', 'ci-sandboxes'\].all(p, p in e.values)/['ci-release', 'ci-docker'].all(p, p in e.values)/" <<<"$ci")"
 contract_refuses "a release Pod policy that admits ephemeral containers" "ephemeral containers" \
   "$(sed "/ephemeralcontainers'\"$/d" <<<"$ci")"
+contract_refuses "a release Pod policy that lets a credential-free Pod off ci-release" "placement by name and ephemeral containers" \
+  "$(sed '/- expression: "!variables.credentialFree || variables.onRelease"/,+1d' <<<"$ci")"
+contract_refuses "a release Pod policy that admits image pull Secrets on a CI node" "and no image pull Secret" \
+  "$(sed 's/&& (!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)//' <<<"$ci")"
+contract_refuses "a release Pod policy that ignores the ci-docker taint" "tolerates a CI taint" \
+  "$(sed "s/\['opspresso.com\/ci-release', 'opspresso.com\/ci-docker', 'agent-forge\/workspace'\]/['opspresso.com\/ci-release']/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits privileged Pods with a credential" "placement by name and ephemeral containers" \
+  "$(sed '/- expression: "!variables.hostAccess || variables.credentialFree"/,+1d' <<<"$ci")"
+contract_refuses "a release Pod policy that admits host paths" "placement by name and ephemeral containers" \
+  "$(sed '/- expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"/,+1d' <<<"$ci")"
+contract_refuses "an image pull Secret on the build account" "has an image pull Secret" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "ServiceAccount" and d["metadata"]["name"] == "ci-release-build":
+        d["imagePullSecrets"] = [{"name": "release-checkout-agent-forge"}]
+print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
+contract_refuses "a release Workflow policy that admits an entrypoint" "a Workflow sets workflowTemplateRef by name" \
+  "$(sed "s/request.operation == 'CREATE' ? \['workflowTemplateRef', 'arguments'\]/request.operation == 'CREATE' ? ['workflowTemplateRef', 'arguments', 'entrypoint']/" <<<"$ci")"
+contract_refuses "a release Workflow policy that only warns" "agent-release-workflows: exists with the release, denies" \
+  "$(sed '/^  policyName: agent-release-workflows$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
+contract_refuses "a SecretStore policy that misses additional roles" "finds the role as role, additional role" \
+  "$(sed 's/+ (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : \[\])//' <<<"$ci")"
+contract_refuses "a SecretStore policy that admits a ClusterSecretStore" "admits the role only in a SecretStore" \
+  "$(sed "s/&& request.kind.kind == 'SecretStore'//" <<<"$ci")"
 
 # The gate of agent-forge-release on a local repository: kubectl prints $WORKFLOWS, the live verify Workflows of
 # tests/ci/verify-workflows.json with their commit labels set per case. Pod paths move into a temporary directory.

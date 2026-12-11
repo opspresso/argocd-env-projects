@@ -4,7 +4,7 @@
 # value again, expressions included. Each Workflow namespace's executor token (ci-verify or ci-release, a Secret that
 # does not expire) may create and patch WorkflowTaskResults, and a step that gains node root can read it. So a task
 # result here carries no double brace in a string that the controller reads, and no output artifact. No template here
-# writes either: publish writes an image digest reference and the release gate a commit SHA, no template references
+# writes either: publish writes an image digest reference, no release template declares an output, no template references
 # outputs.result, so Argo captures no step stdout, and no template declares an output artifact (the controller has no
 # artifact repository or log archive).
 apiVersion: admissionregistration.k8s.io/v1
