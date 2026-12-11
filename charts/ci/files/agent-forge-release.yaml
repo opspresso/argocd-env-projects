@@ -1,0 +1,382 @@
+# Release one tag vX.Y.Z of opspresso/agent-forge (charts/ci README, "릴리즈"). The Sensor agent-forge-release submits it
+# for a new release tag. Steps and what they hold:
+# - gate: resolves the tag to a commit on main, checks its package.json version and waits for a passing verify
+#   Workflow of that commit, or of a commit with the same tree, in agent-ci-docker. No repository code. Its checkout
+#   init container mounts the read-only deploy key; its other containers hold the ci-release-gate token (read the
+#   verify Workflows only), from the volume kube-api.
+# - build: builds the application and the full Sandbox image of the tagged commit with a Docker daemon of its own Pod
+#   (privileged dind sidecar) and runs the image checks of the shared service release (agent-platform
+#   .github/workflows/service-release.yml). Repository code, every Dockerfile RUN included; it can gain root on its
+#   node, so it runs on NodePool ci-release, which runs no other step. No AWS identity, no Kubernetes token in its
+#   containers. Only its checkout init container mounts the deploy key.
+# Mode dry (charts/ci values release.mode) has these two steps only: nothing is published or deployed. The build prints
+# the values that the dry run compares with the images that GitHub published for the same tag.
+# Parameters reach the steps as env only, never as part of a script. The tag comes from the Workflow parameter in every
+# step; the gate's commit is only compared, because the build step can reach the executor token (templates/release.yaml).
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: agent-forge-release
+  namespace: agent-release
+spec:
+  entrypoint: release
+  serviceAccountName: ci-release
+  # Only the Argo executor (wait container) gets the ServiceAccount token; the step code does not. The one exception
+  # is the ci-release-gate token of the gate step, mounted from its volume kube-api.
+  automountServiceAccountToken: false
+  executor:
+    serviceAccountName: ci-release
+  # The gate waits up to 70 minutes for verify, and the build has 60 minutes.
+  activeDeadlineSeconds: 10800
+  # One release at a time.
+  synchronization:
+    mutexes:
+      - name: agent-forge-release
+  # A release Workflow is the record of its tag.
+  ttlStrategy:
+    secondsAfterSuccess: 2592000
+    secondsAfterFailure: 2592000
+  # Every Pod is deleted when it ends, failed ones too: the gate's token is bound to its Pod. Step output stays in Loki.
+  podGC:
+    strategy: OnPodCompletion
+  workflowMetadata:
+    labels:
+      ci.opspresso.com/repo: agent-forge
+      ci.opspresso.com/pipeline: release
+  podMetadata:
+    labels:
+      ci.opspresso.com/role: release
+  securityContext:
+    runAsUser: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    fsGroup: 65534
+    seccompProfile: {type: RuntimeDefault}
+  arguments:
+    parameters:
+      # owner/name from the webhook payload. The checkout refuses any other repository.
+      - name: repo
+      # refs/tags/vX.Y.Z.
+      - name: ref
+      # The object that the tag named in the push event (a commit, or an annotated tag object).
+      - name: hint
+  volumes:
+    - name: checkout-key
+      secret:
+        secretName: release-checkout-agent-forge
+        defaultMode: 0440
+    - name: known-hosts
+      configMap:
+        name: ci-known-hosts
+  templates:
+    - name: release
+      dag:
+        tasks:
+          - name: gate
+            template: gate
+          - name: build
+            template: build
+            depends: gate
+            arguments:
+              parameters:
+                - {name: commit, value: "{{tasks.gate.outputs.parameters.commit}}"}
+
+    # The tag must name a commit on main whose package.json version is the tag, and that commit, or one with the same
+    # tree, must have a verify Workflow in agent-ci-docker that passed checks, runtime, publish and kubernetes. A
+    # skipped step does not count. Only ci-sensor creates Workflows there, from the webhook (charts/ci README).
+    - name: gate
+      activeDeadlineSeconds: 4800
+      # A step whose Pod a Spot reclaim stops (the Pod is deleted, or its container ends on SIGTERM, exit code 143) runs
+      # again on another node. A failed check (any other exit code) is not retried.
+      retryStrategy: &reclaimed
+        limit: 2
+        retryPolicy: Always
+        expression: lastRetry.status == "Error" || lastRetry.exitCode == "143"
+        backoff: {duration: 10s}
+      serviceAccountName: ci-release-gate
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      outputs:
+        parameters:
+          - name: commit
+            valueFrom:
+              path: /work/commit
+      volumes:
+        - name: work
+          emptyDir: {}
+        # The in-cluster config layout of ci-release-gate: a one-hour token, the cluster CA and the namespace. Argo
+        # 4.1.6 writes automountServiceAccountToken into the Pod only when it is false, so the token comes from here.
+        - &kube-api
+          name: kube-api
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+              - downwardAPI: {items: [{path: namespace, fieldRef: {apiVersion: v1, fieldPath: metadata.namespace}}]}
+      initContainers:
+        # The commits that have a passing verify Workflow now, for the same-tree rule. The checkout fetches them.
+        - name: evidence
+          image: &k8s alpine/k8s:1.37.1
+          command: [bash, -euo, pipefail, -c]
+          args:
+            - |
+              kubectl get workflows.argoproj.io --namespace="$VERIFY_NAMESPACE" --selector="$VERIFY_SELECTOR" --output=json > /tmp/workflows.json
+              jq -r "$PASSED" /tmp/workflows.json | sort -u > /work/candidates
+              echo "$(wc -l < /work/candidates) commits have a passing verify Workflow"
+          env:
+            - &verify-namespace {name: VERIFY_NAMESPACE, value: agent-ci-docker}
+            - &verify-selector {name: VERIFY_SELECTOR, value: "ci.opspresso.com/repo=agent-forge,ci.opspresso.com/pipeline=verify"}
+            # kubectl keeps its discovery cache under $HOME.
+            - &k8s-home {name: HOME, value: /tmp}
+            # The commit label of each verify Workflow that succeeded with its four steps Succeeded.
+            - &passed
+              name: PASSED
+              value: >-
+                .items[] | select(.status.phase == "Succeeded")
+                | select([.status.nodes[]? | select(.phase == "Succeeded") | .displayName
+                | select(. == "checks" or . == "runtime" or . == "publish" or . == "kubernetes")] | unique | length == 4)
+                | .metadata.labels["ci.opspresso.com/sha"] // empty | select(test("^[0-9a-f]{40}$"))
+          securityContext: &unprivileged
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources: &small
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - &kube-api-mount {name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+        # Fetches main, the tag and the candidate commits. The gate container decides on them without the key.
+        - name: checkout
+          image: &git alpine/git:v2.54.0
+          command: [sh, -euc]
+          args:
+            - |
+              # The payload is a hint. The repository is fixed here; the ref must be a release tag (the Sensor's filter,
+              # again) and the hint a full object SHA.
+              if [ "$REPO" != "$REPOSITORY" ]; then echo "repo '$REPO' is not $REPOSITORY"; exit 1; fi
+              printf '%s\n' "$REF" | grep -Eqx 'refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' || { echo "ref is not a release tag"; exit 1; }
+              case "$HINT" in *[!0-9a-f]*) echo "hint is not an object SHA"; exit 1 ;; esac
+              if [ "${#HINT}" -ne 40 ]; then echo "hint is not a full object SHA"; exit 1; fi
+              # ssh refuses a group-readable key (the Secret volume is group-readable for fsGroup) and a key without
+              # its final newline, which a Secrets Manager value often loses.
+              (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
+              if [ -n "$(tail -c 1 "$HOME/key")" ]; then echo >> "$HOME/key"; fi
+              export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
+              git init -q /work/src
+              git -C /work/src remote add origin "git@github.com:${REPOSITORY}.git"
+              git -C /work/src fetch -q --no-tags origin "+refs/heads/main:refs/remotes/origin/main" "+$REF:$REF"
+              # Pull request heads are not on main. A commit that cannot be fetched does not count for the same-tree rule.
+              while read -r sha; do
+                case "$sha" in *[!0-9a-f]*) echo "skip candidate '$sha'"; continue ;; esac
+                if [ "${#sha}" -ne 40 ] || git -C /work/src cat-file -e "$sha^{commit}" 2> /dev/null; then continue; fi
+                git -C /work/src fetch -q --no-tags origin "$sha" || echo "cannot fetch $sha; it does not count for the same-tree rule"
+              done < /work/candidates
+              rm -f "$HOME/key"
+          env:
+            - &repository {name: REPOSITORY, value: opspresso/agent-forge}
+            - &repo {name: REPO, value: "{{workflow.parameters.repo}}"}
+            - &ref {name: REF, value: "{{workflow.parameters.ref}}"}
+            - &hint {name: HINT, value: "{{workflow.parameters.hint}}"}
+            # alpine/git has a passwd entry for nobody (65534), which ssh needs.
+            - {name: HOME, value: /tmp}
+          securityContext: *unprivileged
+          resources: *small
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: checkout-key, mountPath: /var/run/ci/checkout-key, readOnly: true}
+            - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
+      container:
+        image: *k8s
+        command: [bash, -euo, pipefail, -c]
+        args:
+          - |
+            cd /work/src
+            tag=${REF#refs/tags/}
+            # The tag still names the object of the push event: a tag moved since then stops the release.
+            named=$(git rev-parse --verify "refs/tags/$tag")
+            [ "$named" = "$HINT" ] || { echo "$tag names $named, not $HINT of the push event"; exit 1; }
+            commit=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+            git merge-base --is-ancestor "$commit" refs/remotes/origin/main || { echo "$tag ($commit) is not on main"; exit 1; }
+            version=$(git show "$commit:package.json" | jq -r .version)
+            [ "v$version" = "$tag" ] || { echo "package.json version $version of $commit does not match $tag"; exit 1; }
+            echo "$tag is $commit on main, version $version"
+            # The commit itself, and the candidates with its tree (a pull request head that main got unchanged).
+            tree=$(git rev-parse "$commit^{tree}")
+            echo "$commit" > /tmp/accepted
+            while read -r candidate; do
+              if git cat-file -e "$candidate^{commit}" 2> /dev/null && [ "$(git rev-parse "$candidate^{tree}")" = "$tree" ]; then
+                echo "$candidate" >> /tmp/accepted
+              fi
+            done < /work/candidates
+            deadline=$(($(date +%s) + WAIT_SECONDS))
+            while :; do
+              kubectl get workflows.argoproj.io --namespace="$VERIFY_NAMESPACE" --selector="$VERIFY_SELECTOR" --output=json > /tmp/workflows.json
+              jq -r "$PASSED" /tmp/workflows.json > /tmp/passed
+              if match=$(grep -m 1 -xF -f /tmp/accepted /tmp/passed); then
+                echo "verify passed for $match"
+                echo "$commit" > /work/commit
+                exit 0
+              elif [ $? -ne 1 ]; then
+                exit 1
+              fi
+              # Every verify Workflow of the commit ended, and none passed: a retry of that verify Workflow, then of this one.
+              ended=$(jq --arg sha "$commit" '[.items[] | select(.metadata.labels["ci.opspresso.com/sha"] == $sha)]
+                | length > 0 and all(.status.phase == "Succeeded" or .status.phase == "Failed" or .status.phase == "Error")' /tmp/workflows.json)
+              if [ "$ended" = true ]; then echo "every verify Workflow of $commit ended without passing its four steps"; exit 1; fi
+              if [ "$(date +%s)" -ge "$deadline" ]; then echo "no passing verify Workflow of $commit within $WAIT_SECONDS seconds"; exit 1; fi
+              sleep "$POLL_SECONDS"
+            done
+        env:
+          - *ref
+          - *hint
+          # Longer than the verify activeDeadlineSeconds (3600).
+          - {name: WAIT_SECONDS, value: "4200"}
+          - {name: POLL_SECONDS, value: "30"}
+          - *verify-namespace
+          - *verify-selector
+          - *k8s-home
+          - *passed
+        securityContext: *unprivileged
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {memory: 512Mi}
+        volumeMounts:
+          - {name: work, mountPath: /work}
+          - *kube-api-mount
+
+    # Build both images of the tagged commit and run the release checks.
+    - name: build
+      activeDeadlineSeconds: 3600
+      retryStrategy: *reclaimed
+      inputs:
+        parameters:
+          # The gate's commit: the checkout compares the tag with it and builds nothing else.
+          - name: commit
+      metadata:
+        annotations:
+          # A running build must not be stopped by node consolidation.
+          karpenter.sh/do-not-disrupt: "true"
+      # The NodePool of this step only (terraform-env-opsp 7-eks-shared ci-release): a large disk, and a taint that no
+      # other step or workload tolerates. Only DaemonSets that tolerate every taint run there too.
+      nodeSelector:
+        karpenter.sh/nodepool: ci-release
+      tolerations:
+        - {key: opspresso.com/ci-release, operator: Equal, value: "true", effect: NoSchedule}
+      initContainers:
+        - name: checkout
+          image: *git
+          command: [sh, -euc]
+          args:
+            - |
+              if [ "$REPO" != "$REPOSITORY" ]; then echo "repo '$REPO' is not $REPOSITORY"; exit 1; fi
+              printf '%s\n' "$REF" | grep -Eqx 'refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' || { echo "ref is not a release tag"; exit 1; }
+              case "$GATE_COMMIT" in *[!0-9a-f]*) echo "the gate's commit is not a commit SHA"; exit 1 ;; esac
+              if [ "${#GATE_COMMIT}" -ne 40 ]; then echo "the gate's commit is not a full commit SHA"; exit 1; fi
+              (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
+              if [ -n "$(tail -c 1 "$HOME/key")" ]; then echo >> "$HOME/key"; fi
+              export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
+              git init -q /work/src
+              git -C /work/src remote add origin "git@github.com:${REPOSITORY}.git"
+              git -C /work/src fetch -q --no-tags --depth 1 origin "+$REF:$REF"
+              rm -f "$HOME/key"
+              commit=$(git -C /work/src rev-parse --verify "$REF^{commit}")
+              [ "$commit" = "$GATE_COMMIT" ] || { echo "$REF is $commit now, not $GATE_COMMIT that the gate checked"; exit 1; }
+              git -C /work/src checkout -q --detach "$commit"
+              echo "$commit" > /work/commit
+              echo "Checked out $REPOSITORY $REF at $commit"
+          env:
+            - *repository
+            - *repo
+            - *ref
+            - {name: GATE_COMMIT, value: "{{inputs.parameters.commit}}"}
+            - {name: HOME, value: /tmp}
+          securityContext: *unprivileged
+          resources: *small
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: checkout-key, mountPath: /var/run/ci/checkout-key, readOnly: true}
+            - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
+      # The Docker daemon of this Pod only: its images, containers and data end with the Pod.
+      sidecars:
+        - name: dind
+          image: docker:29.9.2-dind
+          command: [dockerd-entrypoint.sh]
+          args: [dockerd, --host=unix:///var/run/dind/docker.sock, --group=65534]
+          env:
+            - {name: DOCKER_TLS_CERTDIR, value: ""}
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+          resources:
+            requests: {cpu: "3", memory: 6Gi}
+            limits: {memory: 14Gi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: dind-sock, mountPath: /var/run/dind}
+            - {name: docker-data, mountPath: /var/lib/docker}
+      volumes:
+        - name: work
+          emptyDir: {}
+        - name: dind-sock
+          emptyDir: {}
+        - name: docker-data
+          emptyDir: {}
+      container:
+        image: docker:29.9.2-cli
+        command: [sh, -euc]
+        args:
+          - |
+            cd /work/src
+            commit=$(cat /work/commit)
+            for attempt in $(seq 60); do
+              if docker info > /dev/null 2>&1; then break; fi
+              if [ "$attempt" -eq 60 ]; then echo "the Docker daemon did not start"; exit 1; fi
+              sleep 2
+            done
+            label="org.opencontainers.image.revision=$commit"
+            echo "==> application image"
+            docker build --platform linux/arm64 --label "$label" -t "$APP_IMAGE" .
+            echo "==> Sandbox image"
+            docker build --platform linux/arm64 --target full --label "$label" -t "$SANDBOX_IMAGE" sandbox
+            # The checks of the shared service release (agent-platform .github/workflows/service-release.yml).
+            arch=$(docker run --platform linux/arm64 --rm --network none --entrypoint node "$APP_IMAGE" -p process.arch)
+            [ "$arch" = arm64 ] || { echo "the application image runs on $arch"; exit 1; }
+            for image in "$APP_IMAGE" "$SANDBOX_IMAGE"; do
+              docker image inspect "$image" | grep -Fq "\"org.opencontainers.image.revision\": \"$commit\"" \
+                || { echo "$image has no revision label $commit"; exit 1; }
+            done
+            echo "==> Sandbox tools"
+            docker run --platform linux/arm64 --rm --entrypoint sh "$SANDBOX_IMAGE" -c '
+              set -eu
+              node --version
+              git --version
+              codex --version
+              claude --version
+              opencode --version
+              test -f /opt/workspace/control.mjs
+              test -f /opt/workspace/git.mjs
+            '
+            # The dry run compares these lines with the same command on the images of the same tag that GitHub published
+            # (charts/ci README, "릴리즈"). Builds are not reproducible, so digests differ; file lists must not.
+            echo "==> file lists (path, mode, size) of the working directory and /opt"
+            for image in "$APP_IMAGE" "$SANDBOX_IMAGE"; do
+              echo "$image $(docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -c "$FILE_LIST")"
+            done
+        env:
+          - {name: HOME, value: /work/home}
+          - {name: DOCKER_HOST, value: unix:///var/run/dind/docker.sock}
+          - {name: APP_IMAGE, value: agent-forge:release}
+          - {name: SANDBOX_IMAGE, value: agent-forge-sandbox:release}
+          - name: FILE_LIST
+            value: >-
+              find "$PWD" /opt -xdev \( -type f -o -type l \) -print0 | xargs -0 stat -c "%n %a %s" | LC_ALL=C sort | sha256sum
+        securityContext: *unprivileged
+        resources:
+          requests: {cpu: 500m, memory: 512Mi}
+          limits: {memory: 2Gi}
+        volumeMounts:
+          - {name: work, mountPath: /work}
+          - {name: dind-sock, mountPath: /var/run/dind}

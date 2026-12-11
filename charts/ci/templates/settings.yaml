@@ -1,6 +1,4 @@
-{{- $namespaces := list .Release.Namespace }}
-{{- if include "ci.docker" . }}{{ $namespaces = append $namespaces .Values.docker.namespace }}{{ end }}
-{{- range $namespaces }}
+{{- range splitList "," (include "ci.workflowNamespaces" .) }}
 ---
 # GitHub's published SSH host keys (https://api.github.com/meta), so the checkout verifies the server.
 apiVersion: v1

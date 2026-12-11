@@ -131,6 +131,16 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   Pull requests run the Kubernetes check only when `kubernetesCheck.onPullRequest` is true. `scripts/ci_contract.py` checks these rules, and
   `scripts/test.sh` changes the render to prove that the contract refuses a break of each. `scripts/test.sh` also runs the rendered publish step
   with a crane stub to prove that it refuses a layer outside the image before the copy.
+- The agent-forge release runs in `release.namespace` (`agent-release`, Pod Security privileged), and only when `release.registry` is set
+  (argocd-env-addons passes it with the AppProject change). Sensor `agent-forge-release` accepts only a new tag `vMAJOR.MINOR.PATCH`
+  (`created` true, `deleted` false) and passes `repo`, `ref` and `hint` (a full SHA). `release.mode` is `off` or `dry`: the gate and the
+  build run, and nothing is published. The `build` step runs the tagged commit with a privileged `dind` sidecar only on NodePool
+  `ci-release` (taint `opspresso.com/ci-release`), never on `ci-docker`, and holds no token and no AWS identity. Only the `gate` step
+  holds an identity (`ci-release-gate`, read Workflows in the Docker namespace, from volume `kube-api`). Every step takes the tag from the
+  Workflow parameters; the gate's `commit` output only reaches the build's checkout, which compares it with the tag. The namespace
+  reads its credentials through its own SecretStore `agent-release` (role `agent-release-secrets`, Secrets Manager `/agent-release/*`),
+  never through ClusterSecretStore `secrets-manager`, and no other namespace names that store or those paths. `scripts/ci_contract.py`
+  checks these rules, and `scripts/test.sh` runs the gate script against `tests/ci/verify-workflows.json` with a kubectl stub.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

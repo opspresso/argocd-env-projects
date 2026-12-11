@@ -91,22 +91,41 @@ def brace_free(pattern):
     return pattern.startswith("^") and pattern.endswith("$") and not may_match_brace(sre_parse.parse(pattern))
 
 
-# The Sensors: anchored filters, and Workflows that only reference a template.
+def pipeline(template):
+    return template["spec"]["workflowMetadata"]["labels"]["ci.opspresso.com/pipeline"]
+
+
+# The Sensors: anchored filters, and Workflows that only reference a template. A verify Sensor is named after its
+# repository; the release Sensor <repository>-release starts on a new release tag only.
 sensors = objects("Sensor")
 templates = {(namespace(t), t["metadata"]["name"]): t for t in objects("WorkflowTemplate")}
+RELEASE_TAG = r"^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
 check("each repository has a Sensor", len(sensors) >= 1)
 for sensor in sensors:
     name = sensor["metadata"]["name"]
-    repo = f"^opspresso/{name}$"
+    release = name.endswith("-release")
+    repo = f"^opspresso/{name.removesuffix('-release')}$"
     values = [v for dep in sensor["spec"]["dependencies"] for f in dep["filters"]["data"] if f["type"] == "string"
               for v in f["value"]]
     check(f"{name}: every string filter is an anchored pattern", all(v.startswith("^") and v.endswith("$") for v in values))
     paths = {dep["name"]: {f["path"] for f in dep["filters"]["data"]} for dep in sensor["spec"]["dependencies"]}
     check(f"{name}: each dependency filters the signature header, the event type and the repository",
           all({"headers.X-Hub-Signature-256.0", "body.X-GitHub-Event", "body.repository.full_name"} <= p for p in paths.values()))
-    pull_request = next(d for d in sensor["spec"]["dependencies"] if d["name"] == "pullRequest")
-    check(f"{name}: a pull request runs only from a branch of the repository itself",
-          {"path": "body.pull_request.head.repo.full_name", "type": "string", "value": [repo]} in pull_request["filters"]["data"])
+    check(f"{name}: each dependency accepts its repository only",
+          all({"path": "body.repository.full_name", "type": "string", "value": [repo]} in d["filters"]["data"]
+              for d in sensor["spec"]["dependencies"]))
+    if release:
+        tag = [d["filters"]["data"] for d in sensor["spec"]["dependencies"]]
+        check(f"{name}: release tags only, vMAJOR.MINOR.PATCH from a push",
+              len(tag) == 1 and {"path": "body.ref", "type": "string", "value": [RELEASE_TAG]} in tag[0]
+              and {"path": "body.X-GitHub-Event", "type": "string", "value": ["^push$"]} in tag[0])
+        check(f"{name}: a new tag only, not a moved or deleted one",
+              len(tag) == 1 and {"path": "body.created", "type": "bool", "value": ["true"]} in tag[0]
+              and {"path": "body.deleted", "type": "bool", "value": ["false"]} in tag[0])
+    else:
+        pull_request = next(d for d in sensor["spec"]["dependencies"] if d["name"] == "pullRequest")
+        check(f"{name}: a pull request runs only from a branch of the repository itself",
+              {"path": "body.pull_request.head.repo.full_name", "type": "string", "value": [repo]} in pull_request["filters"]["data"])
     check(f"{name}: each trigger fires on its own dependency",
           sorted(t["template"]["conditions"] for t in sensor["spec"]["triggers"]) == sorted(paths))
     for trigger in sensor["spec"]["triggers"]:
@@ -117,19 +136,21 @@ for sensor in sensors:
         check(f"{label}: the Workflow sets only workflowTemplateRef and arguments",
               sorted(workflow["spec"]) == ["arguments", "workflowTemplateRef"])
         target = (workflow["metadata"].get("namespace", RELEASE), workflow["spec"]["workflowTemplateRef"]["name"])
-        check(f"{label}: the Workflow is created next to its WorkflowTemplate", target in templates)
+        check(f"{label}: the Workflow is created next to its WorkflowTemplate, of its pipeline",
+              target in templates and pipeline(templates[target]) == ("release" if release else "verify"))
         parameters = [p["name"] for p in workflow["spec"]["arguments"]["parameters"]]
-        check(f"{label}: passes repo, sha, ref, event, pr and base only",
-              parameters == ["repo", "sha", "ref", "event", "pr", "base"])
+        expected, shas = (["repo", "ref", "hint"], ("hint",)) if release else (["repo", "sha", "ref", "event", "pr", "base"], ("sha", "base"))
+        check(f"{label}: passes {', '.join(expected)} only", parameters == expected)
         check(f"{label}: payload values go to argument values only",
-              all(re.fullmatch(r"spec\.arguments\.parameters\.\d+\.value", p["dest"]) for p in k8s["parameters"]))
-        # sha and base are commits: their payload fields must pass a full-SHA filter of the trigger's own dependency.
+              all(re.fullmatch(r"spec\.arguments\.parameters\.\d+\.value", p["dest"]) for p in k8s["parameters"])
+              and all(set(p["src"]) == {"dependencyName", "dataKey"} for p in k8s["parameters"]))
+        # Commits and objects: their payload fields must pass a full-SHA filter of the trigger's own dependency.
         dependency = next(d for d in sensor["spec"]["dependencies"] if d["name"] == trigger["template"]["conditions"])
         full_sha = {f["path"] for f in dependency["filters"]["data"] if f["type"] == "string" and f["value"] == ["^[0-9a-f]{40}$"]}
         commits = [p["src"]["dataKey"] for p in k8s["parameters"]
-                   if parameters[int(p["dest"].split(".")[3])] in ("sha", "base")]
-        check(f"{label}: sha and base come from fields filtered as full commit SHAs",
-              len(commits) == 2 and all(c in full_sha for c in commits))
+                   if parameters[int(p["dest"].split(".")[3])] in shas]
+        check(f"{label}: {' and '.join(shas)} {'come' if len(shas) > 1 else 'comes'} from fields filtered as full SHAs",
+              len(commits) == len(shas) and all(c in full_sha for c in commits))
         filters = {}
         for f in dependency["filters"]["data"]:
             filters.setdefault(f["path"], []).append(f)
@@ -146,12 +167,17 @@ sensor_roles = {namespace(r): [(x["apiGroups"], x["resources"], x["verbs"]) for 
 check("the Sensor may only create Workflows, in each Workflow namespace",
       set(sensor_roles) == workflow_namespaces
       and all(rules == [(["argoproj.io"], ["workflows"], ["create"])] for rules in sensor_roles.values()))
+STEP_ACCOUNTS = ("ci-verify", "ci-forge-publish", "ci-forge-kube", "ci-release", "ci-release-gate")
 for account in objects("ServiceAccount"):
-    if account["metadata"]["name"] in ("ci-verify", "ci-forge-publish", "ci-forge-kube", "sandbox", "controller"):
+    if account["metadata"]["name"] in STEP_ACCOUNTS + ("sandbox", "controller"):
         check(f"{namespace(account)}/{account['metadata']['name']}: mounts no token by default",
               account.get("automountServiceAccountToken") is False)
-check("ci-verify carries no AWS role", all(not a["metadata"].get("annotations") for a in objects("ServiceAccount")
-                                            if a["metadata"]["name"] == "ci-verify"))
+check("ci-verify and the release accounts carry no AWS role", all(
+    not a["metadata"].get("annotations") for a in objects("ServiceAccount")
+    if a["metadata"]["name"] in ("ci-verify", "ci-release", "ci-release-gate")))
+verify_namespaces = {ns for (ns, _), t in templates.items() if pipeline(t) == "verify"}
+release_namespaces = {ns for (ns, _), t in templates.items() if pipeline(t) == "release"}
+check("a namespace holds verify or release Workflows, not both", not verify_namespaces & release_namespaces)
 
 # The webhook route: one host, one path, POST, and no sign-in policy.
 routes = objects("HTTPRoute")
@@ -175,6 +201,10 @@ for ns in sorted(workflow_namespaces - {RELEASE}):
     check(f"{ns}: Pods reach DNS, the API server and public SSH, HTTP and HTTPS only",
           egress_ports(egress) == [("TCP", 22), ("TCP", 53), ("TCP", 80), ("TCP", 443), ("TCP", 443), ("UDP", 53)]
           and len(public) == 1 and "169.254.0.0/16" in public[0]["to"][0]["ipBlock"]["except"])
+    if ns in release_namespaces:
+        check(f"{ns}: no Pod reaches the Pod Identity agent", not objects("NetworkPolicy", ns) or all(
+            p["metadata"]["name"] in ("ci-ingress", "ci-egress") for p in objects("NetworkPolicy", ns)))
+        continue
     publish = one("NetworkPolicy", "ci-publish", ns)["spec"]
     check(f"{ns}: only the publish step reaches the Pod Identity agent",
           publish["podSelector"] == {"matchLabels": {"ci.opspresso.com/step": "publish"}}
@@ -225,7 +255,7 @@ for policy in policies:
     accounts = sorted(a["metadata"]["name"] for a in objects("ServiceAccount", selector))
     check(f"{selector}: holds only the sandbox and controller accounts", accounts == ["controller", "sandbox"])
     bound = sorted((b["roleRef"]["name"], s["namespace"], s["name"]) for b in objects("RoleBinding", selector) for s in b["subjects"])
-    docker = sorted(workflow_namespaces - {RELEASE})
+    docker = sorted(verify_namespaces - {RELEASE})
     check(f"{selector}: Roles go to controller and the check's ci-forge-kube only",
           bound == sorted([("controller", selector, "controller")] + [("ci-forge-check", n, "ci-forge-kube") for n in docker]))
     forbidden = [r for role in objects("Role", selector) for r in role["rules"]
@@ -287,7 +317,7 @@ publishers = {"ci-forge-publish"}
 TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount"
 # The accounts that a Role binds, other than the executor: a step that runs as one of them calls the API.
 api_accounts = {(s.get("namespace", namespace(b)), s["name"]) for b in objects("RoleBinding") for s in b["subjects"]
-                if s["kind"] == "ServiceAccount" and s["name"] != "ci-verify"}
+                if s["kind"] == "ServiceAccount" and b["roleRef"]["name"] != "ci-executor"}
 
 
 # The one token volume: the in-cluster config layout (token of the default audience for one hour, the cluster CA, the
@@ -308,17 +338,22 @@ def projecting(spec):
 def projects_token(spec):
     return bool(projecting(spec))
 
-# The NodePool of the privileged Docker step (terraform-env-opsp 7-eks-shared ci-docker) and its taint: its nodes run
-# nothing else, so the step's way to node root reaches no credential of another step.
-DOCKER_POOL, DOCKER_TAINT = "ci-docker", "opspresso.com/ci-docker"
+# The NodePool of each pipeline's privileged Docker step (terraform-env-opsp 7-eks-shared ci-docker, ci-release) and its
+# taint: their nodes run nothing else, so the step's way to node root reaches no credential of another step. Pull
+# request code runs on ci-docker, so a release image is never built there.
+POOLS = {"verify": ("ci-docker", "opspresso.com/ci-docker"), "release": ("ci-release", "opspresso.com/ci-release")}
+ACCOUNTS = {"verify": "ci-verify", "release": "ci-release"}
 for (ns, name), template in templates.items():
     spec = template["spec"]
+    kind = pipeline(template)
     steps = [t for t in spec["templates"] if "container" in t]
-    check(f"{name}: runs as ci-verify with no token by default",
-          spec["serviceAccountName"] == "ci-verify" and spec["automountServiceAccountToken"] is False
-          and spec["executor"] == {"serviceAccountName": "ci-verify"})
+    default = ACCOUNTS[kind]
+    DOCKER_POOL, DOCKER_TAINT = POOLS[kind]
+    check(f"{name}: runs as {default} with no token by default",
+          spec["serviceAccountName"] == default and spec["automountServiceAccountToken"] is False
+          and spec["executor"] == {"serviceAccountName": default})
     for t in steps:
-        account = t.get("serviceAccountName", "ci-verify")
+        account = t.get("serviceAccountName", default)
         keys = [c["name"] for c in containers(t) if any(m["name"].startswith("checkout-key") for m in c.get("volumeMounts", []))]
         check(f"{name}/{t['name']}: sets no automountServiceAccountToken, which Argo never writes as true",
               "automountServiceAccountToken" not in t)
@@ -334,7 +369,7 @@ for (ns, name), template in templates.items():
         if account in publishers:
             check(f"{name}/{t['name']}: the AWS identity runs no repository checkout and mounts no deploy key", not keys)
         elif (ns, account) not in api_accounts:
-            check(f"{name}/{t['name']}: runs as ci-verify", account == "ci-verify")
+            check(f"{name}/{t['name']}: runs as {default}", account == default)
         check(f"{name}/{t['name']}: only checkout init containers mount a deploy key",
               all(k.startswith("checkout") for k in keys)
               and all(c["name"] in [i["name"] for i in t.get("initContainers", [])] for c in containers(t) if c["name"] in keys))
@@ -344,29 +379,72 @@ for (ns, name), template in templates.items():
         check(f"{name}/{t['name']}: privileged only as the dind sidecar, on NodePool {DOCKER_POOL} of a Docker namespace",
               not privileged or (privileged == ["dind"] and [s["name"] for s in t.get("sidecars", [])] == ["dind"]
                                  and ns != RELEASE and pool == DOCKER_POOL and tolerated == [DOCKER_TAINT]))
-        check(f"{name}/{t['name']}: only a privileged step runs on NodePool {DOCKER_POOL}",
-              bool(privileged) or (pool != DOCKER_POOL and DOCKER_TAINT not in tolerated))
+        check(f"{name}/{t['name']}: only a privileged step runs on a Docker NodePool",
+              bool(privileged) or all(pool != p and taint not in tolerated for p, taint in POOLS.values()))
     check(f"{name}: no Workflow-level volume projects a ServiceAccount token", not projects_token(spec))
-    check(f"{name}: verify Pods carry the NetworkPolicy label", spec["podMetadata"]["labels"] == {"ci.opspresso.com/role": "verify"})
+    check(f"{name}: {kind} Pods carry the label of their role", spec["podMetadata"]["labels"] == {"ci.opspresso.com/role": kind})
     if any(projects_token(t) for t in spec["templates"]):
         check(f"{name}: a step with a ServiceAccount token has its Pod deleted when it ends, failed or not",
               spec.get("podGC") == {"strategy": "OnPodCompletion"})
     if spec.get("volumeClaimTemplates"):
         check(f"{name}: deletes its claims when the Workflow ends, failed or not",
               spec.get("volumeClaimGC") == {"strategy": "OnWorkflowCompletion"})
-    check(f"{name}: kept 7 days after success and 14 days after failure",
-          spec["ttlStrategy"] == {"secondsAfterSuccess": 604800, "secondsAfterFailure": 1209600})
     metadata = spec["workflowMetadata"]
-    check(f"{name}: labels repo, sha and pipeline",
-          metadata["labels"]["ci.opspresso.com/pipeline"] == "verify" and "ci.opspresso.com/repo" in metadata["labels"]
-          and metadata["labelsFrom"] == {"ci.opspresso.com/sha": {"expression": "workflow.parameters.sha"}})
     users = sorted({t.get("serviceAccountName") for t in spec["templates"] if t.get("serviceAccountName")})
-    check(f"{name}: the publish identity serves one template only",
-          sum(t.get("serviceAccountName") in publishers for t in spec["templates"]) <= 1 and set(users) <= {"ci-forge-publish", "ci-forge-kube"})
+    if kind == "verify":
+        check(f"{name}: kept 7 days after success and 14 days after failure",
+              spec["ttlStrategy"] == {"secondsAfterSuccess": 604800, "secondsAfterFailure": 1209600})
+        check(f"{name}: labels repo, sha and pipeline",
+              "ci.opspresso.com/repo" in metadata["labels"]
+              and metadata["labelsFrom"] == {"ci.opspresso.com/sha": {"expression": "workflow.parameters.sha"}})
+        check(f"{name}: the publish identity serves one template only",
+              sum(t.get("serviceAccountName") in publishers for t in spec["templates"]) <= 1 and set(users) <= {"ci-forge-publish", "ci-forge-kube"})
+    else:
+        check(f"{name}: kept 30 days, the record of its tag",
+              spec["ttlStrategy"] == {"secondsAfterSuccess": 2592000, "secondsAfterFailure": 2592000})
+        check(f"{name}: labels repo and pipeline, from the template only",
+              sorted(metadata["labels"]) == ["ci.opspresso.com/pipeline", "ci.opspresso.com/repo"] and not metadata.get("labelsFrom"))
+        check(f"{name}: one release at a time", spec.get("synchronization") == {"mutexes": [{"name": name}]})
+        check(f"{name}: only the gate holds an identity of its own", users == ["ci-release-gate"]
+              and [t["name"] for t in spec["templates"] if t.get("serviceAccountName")] == ["gate"])
+        # The build Pod can reach the executor token, which may write any task result here: a step output only feeds the
+        # build's commit input, which its checkout compares with the tag and does not choose.
+        references = re.findall(r"\{\{\s*tasks\.[^}]*\}\}", json.dumps(spec))
+        check(f"{name}: the gate's commit is the only step output a step reads",
+              references == ["{{tasks.gate.outputs.parameters.commit}}"])
     scripts = [s for t in steps for c in containers(t) for s in c.get("command", []) + c.get("args", [])]
     check(f"{name}: parameters reach the steps as env only, never in a script", not any("{{" in s for s in scripts))
     check(f"{name}: every container declares requests and a memory limit",
           all(c["resources"]["requests"].get("cpu") and c["resources"]["requests"].get("memory")
               and c["resources"]["limits"].get("memory") for t in steps for c in containers(t)))
+
+# The release namespace: its own SecretStore, which only it names, and Roles that read the verify evidence only.
+stores = objects("SecretStore")
+check("a SecretStore exists only in the release namespace",
+      sorted(namespace(s) for s in stores) == sorted(release_namespaces))
+for store in stores:
+    aws = store["spec"]["provider"]["aws"]
+    check(f"{namespace(store)}/{store['metadata']['name']}: assumes role agent-release-secrets with the controller's identity",
+          aws.get("service") == "SecretsManager" and str(aws.get("role", "")).endswith(":role/agent-release-secrets")
+          and "auth" not in aws)
+for es in objects("ExternalSecret"):
+    ref = es["spec"]["secretStoreRef"]
+    keys = [d["remoteRef"]["key"] for d in es["spec"].get("data", [])]
+    label = f"{namespace(es)}/{es['metadata']['name']}"
+    if namespace(es) in release_namespaces:
+        check(f"{label}: reads /agent-release/ through the namespace's SecretStore",
+              ref == {"kind": "SecretStore", "name": "agent-release"} and keys and all(k.startswith("/agent-release/") for k in keys))
+    else:
+        check(f"{label}: reads through ClusterSecretStore secrets-manager, never /agent-release/",
+              ref == {"kind": "ClusterSecretStore", "name": "secrets-manager"} and not any(k.startswith("/agent-release/") for k in keys))
+for ns in sorted(release_namespaces):
+    check(f"{ns}: holds only the release accounts",
+          sorted(a["metadata"]["name"] for a in objects("ServiceAccount", ns)) == ["ci-release", "ci-release-gate"])
+gate_roles = [r for r in objects("Role") if r["metadata"]["name"] == "ci-release-gate"]
+check("the release gate only reads the Workflows of the verify namespaces",
+      sorted(namespace(r) for r in gate_roles) == sorted(verify_namespaces - {RELEASE}) if release_namespaces else not gate_roles)
+check("the release gate's Role reads Workflows only", all(
+    [(x["apiGroups"], x["resources"], x["verbs"]) for x in r["rules"]] == [(["argoproj.io"], ["workflows"], ["get", "list", "watch"])]
+    for r in gate_roles))
 
 sys.exit(1 if failures else 0)

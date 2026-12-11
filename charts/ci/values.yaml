@@ -55,6 +55,23 @@ kubernetesCheck:
 # IP of `kubernetes` in the default namespace. Do not list the control plane endpoint IPs; they change with it.
 apiServer:
   cidrs: []
+# The agent-forge release (files/agent-forge-release.yaml): a new tag vX.Y.Z of opspresso/agent-forge starts it (Sensor
+# agent-forge-release). It runs in its own namespace, which holds the release credentials and runs no pull request
+# code (charts/ci README, "릴리즈"). Nothing of it renders until registry is set: argocd-env-addons passes registry
+# together with the AppProject ci change that admits the namespace.
+release:
+  # off: nothing renders. dry: the gate and the build run, and nothing is published or deployed.
+  mode: dry
+  namespace: agent-release
+  # The prod ECR repository of agent-forge (argocd-env-addons env: agent_ci.release_registry).
+  registry: ""
+  # The role that SecretStore agent-release assumes (terraform-env-opsp 7-eks-shared output
+  # agent_release_secrets_role_arn). It reads /agent-release/* in Secrets Manager only, outside the /k8s/* paths of
+  # ClusterSecretStore secrets-manager, which the namespaces that run repository code may use.
+  secretsRoleArn: ""
+  # Secrets Manager secret of the private key of a read-only deploy key of opspresso/agent-forge, used by this
+  # namespace only.
+  checkoutKeyKey: /agent-release/checkout-agent-forge
 # The cluster DNS Service IP (kube-dns). EKS Auto Mode answers DNS there instead of from kube-system Pods.
 dns:
   cidrs: [172.20.0.10/32]

@@ -22,23 +22,7 @@ metadata:
 spec:
   eventBusName: default
   template:
-    serviceAccountName: ci-sensor
-    metadata:
-      labels:
-        ci.opspresso.com/role: sensor
-    securityContext:
-      runAsUser: 9731
-      runAsGroup: 9731
-      runAsNonRoot: true
-      seccompProfile: {type: RuntimeDefault}
-    container:
-      resources:
-        requests: {cpu: 10m, memory: 32Mi}
-        limits: {memory: 128Mi}
-      securityContext:
-        allowPrivilegeEscalation: false
-        capabilities:
-          drop: [ALL]
+    {{- include "ci.sensorTemplate" $ | nindent 4 }}
   dependencies:
     # pull_request opened, synchronize or reopened: verify the head commit of the pull request. The base commit is the
     # tip of the base branch; the changes step compares the head with their merge base.

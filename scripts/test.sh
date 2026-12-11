@@ -612,7 +612,9 @@ fails "a manifest that is not YAML is refused" "" check <<<"kind: [unclosed"
 
 # charts/ci: the GitHub webhook, Sensors and verify WorkflowTemplates of agent* repository CI.
 ci_set=(--namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}'
-  --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci)
+  --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
+  --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-forge
+  --set release.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-secrets)
 ci=$(helm template ci charts/ci "${ci_set[@]}")
 fails "the CI webhook host is required" "hooks.host is required" \
   helm template ci charts/ci "${ci_set[@]}" --set hooks.host=
@@ -623,6 +625,15 @@ fails "a Docker repository needs the scratch registry" "scratchRegistry is requi
 fails "a repository without a verify WorkflowTemplate is refused" "files/other-verify.yaml is missing" \
   helm template ci charts/ci "${ci_set[@]}" \
   --set 'repositories[0].owner=opspresso' --set 'repositories[0].name=other' --set 'repositories[0].checkoutKeyKey=/k8s/x'
+fails "the release needs its secrets role" "release.secretsRoleArn is required" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=
+fails "the release publishes to the ECR repository agent-forge only" "release.registry must be" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
+fails "the release has no publish mode yet" "release.mode must be off or dry" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.mode=publish
+refuse "nothing of the release renders before argocd-env-addons passes its registry" 'agent-release' \
+  "$(helm template ci charts/ci "${ci_set[@]}" --set release.registry=)"
+refuse "nothing of the release renders in mode off" 'agent-release' "$(helm template ci charts/ci "${ci_set[@]}" --set release.mode=off)"
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
 expect "the webhook secret comes from Secrets Manager" 'key: "/k8s/common/agent-ci-github-webhook-secret"' "$ci"
@@ -693,6 +704,80 @@ contract_refuses "a Workflow-level ServiceAccount token" "no Workflow-level volu
   "$(change_steps 't["name"] == "checks"' 'd["spec"]["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}); t["container"]["volumeMounts"].append('"$token_mount"')')"
 contract_refuses "a second, longer ci-forge-kube token in the checkout container" "token reaches each container but checkout" \
   "$(change_steps "$kube" 't["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}); [c.setdefault("volumeMounts", []).append('"$token_mount"') for c in steps if c.get("name", "").startswith("checkout")]')"
+contract_refuses "a release Sensor that starts on a moved tag" "a new tag only" "$(grep -v 'path: body.created' <<<"$ci")"
+contract_refuses "a release Sensor for any tag" "release tags only" \
+  "$(sed '/path: body.ref, .*refs\/tags/s|value: \[.*\]|value: ["^refs/tags/[a-z0-9.]+$"]|' <<<"$ci")"
+contract_refuses "the release build on the pull request NodePool" "on NodePool ci-release" \
+  "$(sed 's|karpenter.sh/nodepool: ci-release|karpenter.sh/nodepool: ci-docker|' <<<"$ci")"
+contract_refuses "a ServiceAccount token in the release build" "build: mounts no ServiceAccount token" \
+  "$(change_steps 't["name"] == "build"' 't["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}})')"
+contract_refuses "a release secret through the ClusterSecretStore" "through the namespace's SecretStore" \
+  "$(sed '/name: release-checkout-agent-forge$/,/name: agent-release$/{s/kind: SecretStore/kind: ClusterSecretStore/;s/name: agent-release$/name: secrets-manager/;}' <<<"$ci")"
+contract_refuses "the release SecretStore in a namespace that runs pull request code" "SecretStore exists only in the release namespace" \
+  "$(sed '/^kind: SecretStore$/,/^spec:/s/namespace: agent-release/namespace: agent-ci-docker/' <<<"$ci")"
+contract_refuses "a release gate that may create Workflows" "reads Workflows only" \
+  "$(sed '/name: ci-release-gate$/,/verbs:/s/verbs: \[get, list, watch\]/verbs: [get, list, watch, create]/' <<<"$ci")"
+contract_refuses "a task result policy without the release namespace" "covers every Workflow namespace" \
+  "$(sed '/^            - agent-release$/d' <<<"$ci")"
+contract_refuses "a release step that reads another step output" "the only step output a step reads" \
+  "$(change_steps 't["name"] == "build"' 't["container"]["env"].append({"name": "X", "value": "{{tasks.gate.outputs.parameters.version}}"})')"
+
+# The gate of agent-forge-release on a local repository: kubectl prints $WORKFLOWS, the live verify Workflows of
+# tests/ci/verify-workflows.json with their commit labels set per case. Pod paths move into a temporary directory.
+gate_dir=$(mktemp -d)
+mkdir -p "$gate_dir/bin" "$gate_dir/origin"
+printf '#!/bin/sh\ncat "$WORKFLOWS"\n' > "$gate_dir/bin/kubectl"
+chmod +x "$gate_dir/bin/kubectl"
+gate_script=$(yq '.spec.templates[] | select(.name == "gate") | .container.args[0]' charts/ci/files/agent-forge-release.yaml)
+gate_passed=$(yq '.spec.templates[] | select(.name == "gate") | .container.env[] | select(.name == "PASSED") | .value' charts/ci/files/agent-forge-release.yaml)
+(
+  cd "$gate_dir/origin" && git init -q -b main && git config user.email t@example.invalid && git config user.name t
+  printf '{"version": "1.2.3"}\n' > package.json && git add package.json && git commit -qm release
+  git tag -a v1.2.3 -m v1.2.3 && git tag v9.9.9
+  # A pull request head with the tree of the release commit, and a commit off main.
+  git update-ref refs/pull/1/head "$(git commit-tree -p HEAD -m head "$(git rev-parse 'HEAD^{tree}')")"
+  git checkout -q -b side && git commit -q --allow-empty -m side && git tag v1.2.4-side && git checkout -q main
+)
+release_commit=$(git -C "$gate_dir/origin" rev-parse main)
+same_tree=$(git -C "$gate_dir/origin" rev-parse refs/pull/1/head)
+# gate <tag> <workflows: "label-sha fixture-name [phase]" ...>: runs the gate, prints the commit it chose. GATE_HINT
+# replaces the object that the push event reported.
+gate() {
+  local tag=$1 run="$gate_dir/run" spec; shift
+  rm -rf "$run"; mkdir -p "$run/work" "$run/tmp"
+  git clone -q --no-checkout "$gate_dir/origin" "$run/work/src"
+  git -C "$run/work/src" update-ref refs/remotes/origin/main "$release_commit"
+  git -C "$run/work/src" fetch -q origin refs/pull/1/head
+  printf '%s\n' "$same_tree" > "$run/work/candidates"
+  echo '[]' > "$run/items.json"
+  for spec in "$@"; do
+    set -- $spec
+    jq --arg sha "$1" --arg name "$2" --arg phase "${3:-}" --slurpfile items "$run/items.json" \
+      '$items[0] + [.items[] | select(.metadata.name == $name) | .metadata.labels["ci.opspresso.com/sha"] = $sha
+        | if $phase == "" then . else .status.phase = $phase end]' tests/ci/verify-workflows.json > "$run/next.json"
+    mv "$run/next.json" "$run/items.json"
+  done
+  jq '{items: .}' "$run/items.json" > "$run/workflows.json"
+  # A placeholder first: $run itself may be under /tmp.
+  sed -e 's|/work/|@run@/work/|g; s|/tmp/|@run@/tmp/|g' -e "s|@run@|$run|g" <<<"$gate_script" > "$run/gate.sh"
+  (cd "$run" && PATH="$gate_dir/bin:$PATH" WORKFLOWS="$run/workflows.json" PASSED=$gate_passed REF="refs/tags/$tag" \
+    HINT=${GATE_HINT:-$(git -C "$gate_dir/origin" rev-parse "refs/tags/$tag")} WAIT_SECONDS=1 POLL_SECONDS=1 VERIFY_NAMESPACE=x VERIFY_SELECTOR=x \
+    bash -euo pipefail gate.sh > log 2>&1) && cat "$run/work/commit"
+}
+gate_expect() { local name=$1 want=$2; shift 2; if [ "$(gate "$@")" = "$want" ]; then pass "$name"; else fail "$name ($(cat "$gate_dir/run/log"))"; fi; }
+gate_refuses() { local name=$1 why=$2; shift 2; if gate "$@" > /dev/null || ! grep -q -- "$why" "$gate_dir/run/log"; then
+  fail "the gate refuses $name ($(cat "$gate_dir/run/log"))"; else pass "the gate refuses $name"; fi; }
+gate_expect "the gate accepts a passing verify Workflow of the tagged commit" "$release_commit" v1.2.3 "$release_commit agent-forge-verify-xpx6j"
+gate_expect "the gate accepts a passing verify Workflow of a commit with the same tree" "$release_commit" v1.2.3 "$same_tree agent-forge-verify-xpx6j"
+gate_refuses "a verify Workflow that skipped steps" "ended without passing" v1.2.3 "$release_commit agent-forge-verify-4thts"
+gate_refuses "a failed verify Workflow" "ended without passing" v1.2.3 "$release_commit agent-forge-verify-2rfkg"
+gate_refuses "a verify Workflow that is still running at the deadline" "within 1 seconds" v1.2.3 \
+  "$release_commit agent-forge-verify-xpx6j Running"
+gate_refuses "a tag whose version is not package.json's" "does not match v9.9.9" v9.9.9 "$release_commit agent-forge-verify-xpx6j"
+gate_refuses "a tag off main" "is not on main" v1.2.4-side "$release_commit agent-forge-verify-xpx6j"
+GATE_HINT=$release_commit gate_refuses "a tag moved since the push event" "not $release_commit of the push event" v1.2.3 \
+  "$release_commit agent-forge-verify-xpx6j"
+rm -rf "$gate_dir"
 
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
 # inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
@@ -755,7 +840,7 @@ if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.
   if argo lint --offline charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml >/dev/null; then
     pass "argo lint accepts the WorkflowTemplates"; else fail "argo lint accepts the WorkflowTemplates"; fi
-  if argo lint --offline charts/ci/files/*-verify.yaml >/dev/null; then
+  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml >/dev/null; then
     pass "argo lint accepts the CI WorkflowTemplates"; else fail "argo lint accepts the CI WorkflowTemplates"; fi
 else
   echo "skip argo lint (argo CLI not installed)"

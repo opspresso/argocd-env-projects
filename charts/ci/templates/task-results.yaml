@@ -1,12 +1,12 @@
-{{- $namespaces := list .Release.Namespace }}
-{{- if include "ci.docker" . }}{{ $namespaces = append $namespaces .Values.docker.namespace }}{{ end }}
+{{- $namespaces := splitList "," (include "ci.workflowNamespaces" .) }}
 # Step outputs reach the controller's template substitution. Argo puts a task output (agent-forge-verify:
 # tasks.publish.outputs.parameters.image) into the inputs of the next step and substitutes double-brace text in that
-# value again, expressions included. Each Workflow namespace's executor token (ci-verify, a Secret that does not
-# expire) may create and patch WorkflowTaskResults, and a step that gains node root can read it. So a task result here
-# carries no double brace in a string that the controller reads, and no output artifact. No template here writes either:
-# publish writes an image digest reference, no template references outputs.result, so Argo captures no step stdout,
-# and no template declares an output artifact (the controller has no artifact repository or log archive).
+# value again, expressions included. Each Workflow namespace's executor token (ci-verify or ci-release, a Secret that
+# does not expire) may create and patch WorkflowTaskResults, and a step that gains node root can read it. So a task
+# result here carries no double brace in a string that the controller reads, and no output artifact. No template here
+# writes either: publish writes an image digest reference and the release gate a commit SHA, no template references
+# outputs.result, so Argo captures no step stdout, and no template declares an output artifact (the controller has no
+# artifact repository or log archive).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

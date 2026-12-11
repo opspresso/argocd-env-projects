@@ -1,0 +1,298 @@
+{{- if include "ci.release" . }}
+{{- if not (has .Values.release.mode (list "dry")) }}{{ fail "release.mode must be off or dry: the publish steps are not in this chart yet" }}{{ end }}
+{{- $ns := .Values.release.namespace }}
+{{- $docker := .Values.docker.namespace }}
+{{- $registry := .Values.release.registry }}
+{{- if not (regexMatch "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/agent-forge$" $registry) }}{{ fail "release.registry must be the ECR repository agent-forge" }}{{ end }}
+{{- $region := index (splitList "." $registry) 3 }}
+{{- if not .Values.release.secretsRoleArn }}{{ fail "release.secretsRoleArn is required with release.registry" }}{{ end }}
+# The agent-forge release: Workflows of tagged main commits only (Sensor agent-forge-release), and the release
+# credentials. No pull request code runs here. The build step runs the tagged commit's Dockerfiles with a privileged
+# dind sidecar, on NodePool ci-release, whose taint no other step tolerates; it mounts no Secret outside its checkout
+# init container and no ServiceAccount token. Argo CD keeps the namespace when the chart drops it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+# The release credentials come from Secrets Manager /agent-release/* through this store only. The External Secrets
+# controller assumes role agent-release-secrets for it (terraform-env-opsp 7-eks-shared). ClusterSecretStore
+# secrets-manager does not admit this namespace, and no other namespace of this chart names this store or role
+# (scripts/ci_contract.py).
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: agent-release
+  namespace: {{ $ns }}
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: {{ $region | quote }}
+      role: {{ .Values.release.secretsRoleArn | quote }}
+---
+# The private key of a read-only deploy key of opspresso/agent-forge that only this namespace uses (checkout init
+# containers only). The key of agent-ci-docker, where pull request code runs, is another key.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: release-checkout-agent-forge
+  namespace: {{ $ns }}
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: agent-release
+  target:
+    name: release-checkout-agent-forge
+  data:
+    - secretKey: key
+      remoteRef:
+        key: {{ required "release.checkoutKeyKey is required" .Values.release.checkoutKeyKey | quote }}
+---
+# ci-sensor (in the chart's namespace) creates the release Workflows here, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-sensor
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-sensor
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-sensor
+subjects:
+  - kind: ServiceAccount
+    name: ci-sensor
+    namespace: {{ .Release.Namespace }}
+---
+# The release steps run as ci-release: no AWS identity and no token in the step containers.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-release
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+# The executor (wait container) token, as ci-verify's in the other Workflow namespaces (templates/docker.yaml): Argo
+# 4.1.6 mounts it only from this Secret, and its only grant is Role ci-executor. The build step can read it through its
+# privileged Docker daemon. So the steps take the tag from the Workflow parameters, not from another step's output, and
+# use the gate's commit only to compare.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-release.service-account-token
+  namespace: {{ $ns }}
+  annotations:
+    kubernetes.io/service-account.name: ci-release
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-executor
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflowtaskresults]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-executor
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-executor
+subjects:
+  - kind: ServiceAccount
+    name: ci-release
+    namespace: {{ $ns }}
+---
+# ci-release-gate reads the verify Workflows of agent-forge, the release evidence (files/agent-forge-release.yaml,
+# gate). Only the gate step uses it, from its projected volume kube-api; the step runs no repository code.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-release-gate
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-release-gate
+  namespace: {{ $docker }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-release-gate
+  namespace: {{ $docker }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-release-gate
+subjects:
+  - kind: ServiceAccount
+    name: ci-release-gate
+    namespace: {{ $ns }}
+---
+# One release at a time (Workflow mutex): gate 0.2 CPU, build 4 CPU / 7Gi (dind included), plus the executors.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ci
+  namespace: {{ $ns }}
+spec:
+  hard:
+    pods: "6"
+    requests.cpu: "6"
+    requests.memory: 12Gi
+    limits.memory: 24Gi
+    persistentvolumeclaims: "0"
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ci
+  namespace: {{ $ns }}
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 10m, memory: 64Mi}
+      default: {memory: 256Mi}
+      max: {memory: 16Gi}
+---
+# No Pod here takes connections: dind serves its socket on a shared volume.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-ingress
+  namespace: {{ $ns }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# Every Pod here: DNS, the Kubernetes API server (the Argo executor, and the gate) and public addresses on SSH, HTTP
+# and HTTPS (github.com, npm, container registries, Debian mirrors). No cluster service, VPC address or metadata
+# endpoint, the EKS Pod Identity agent included. The Docker daemon's containers share the Pod network and these rules.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-egress
+  namespace: {{ $ns }}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        {{- range .Values.dns.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        {{- if not .Values.apiServer.cidrs }}{{ fail "apiServer.cidrs is required" }}{{ end }}
+        {{- range .Values.apiServer.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - {protocol: TCP, port: 22}
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 443}
+---
+{{- /*
+A new release tag of opspresso/agent-forge starts the release. The payload is a hint, as in templates/sensors.yaml:
+the Sensor passes repo, ref and hint (the tag's object, body.after) only, and the gate re-derives the commit from git.
+GitHub sends a tag push as a push event; created and deleted keep a moved or deleted tag out. GitHub sends no push
+event when more than three tags are pushed at once, so push one release tag at a time.
+*/}}
+apiVersion: argoproj.io/v1alpha1
+kind: Sensor
+metadata:
+  name: agent-forge-release
+spec:
+  eventBusName: default
+  template:
+    {{- include "ci.sensorTemplate" . | nindent 4 }}
+  dependencies:
+    - name: releaseTag
+      eventSourceName: github
+      eventName: repos
+      filters:
+        data:
+          - {path: headers.X-Hub-Signature-256.0, type: string, value: ["^sha256=[0-9a-f]{64}$"]}
+          - {path: body.X-GitHub-Event, type: string, value: ["^push$"]}
+          - {path: body.repository.full_name, type: string, value: ["^opspresso/agent-forge$"]}
+          # Release tags only: vMAJOR.MINOR.PATCH, no leading zeros, nothing after the patch number.
+          - {path: body.ref, type: string, value: ["^refs/tags/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"]}
+          - {path: body.created, type: bool, value: ["true"]}
+          - {path: body.deleted, type: bool, value: ["false"]}
+          - {path: body.after, type: string, value: ["^[0-9a-f]{40}$"]}
+  triggers:
+    - template:
+        name: agent-forge-release
+        conditions: releaseTag
+        k8s:
+          operation: create
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: agent-forge-release-
+                namespace: {{ $ns }}
+              spec:
+                workflowTemplateRef:
+                  name: agent-forge-release
+                arguments:
+                  parameters:
+                    - {name: repo, value: ""}
+                    - {name: ref, value: ""}
+                    - {name: hint, value: ""}
+          parameters:
+            - src: {dependencyName: releaseTag, dataKey: body.repository.full_name}
+              dest: spec.arguments.parameters.0.value
+            - src: {dependencyName: releaseTag, dataKey: body.ref}
+              dest: spec.arguments.parameters.1.value
+            - src: {dependencyName: releaseTag, dataKey: body.after}
+              dest: spec.arguments.parameters.2.value
+      retryStrategy:
+        steps: 3
+        duration: 2s
+        factor: 2
+{{- end }}

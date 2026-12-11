@@ -1,0 +1,257 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "kind": "Workflow",
+      "metadata": {
+        "name": "agent-forge-verify-xpx6j",
+        "labels": {
+          "ci.opspresso.com/pipeline": "verify",
+          "ci.opspresso.com/repo": "agent-forge",
+          "ci.opspresso.com/sha": "165a3ca2ea1619ecc9aaa57913a82779ad6e4eba"
+        }
+      },
+      "spec": {
+        "arguments": {
+          "parameters": [
+            {
+              "name": "event",
+              "value": "push"
+            }
+          ]
+        }
+      },
+      "status": {
+        "phase": "Succeeded",
+        "nodes": {
+          "agent-forge-verify-xpx6j": {
+            "displayName": "agent-forge-verify-xpx6j",
+            "type": "DAG",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-1709252556": {
+            "displayName": "runtime(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-1919636562": {
+            "displayName": "cleanup",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-1954785857": {
+            "displayName": "checks(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-2337228954": {
+            "displayName": "checks",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-2352189216": {
+            "displayName": "[0]",
+            "type": "StepGroup",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-3012083983": {
+            "displayName": "kubernetes",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-3813603005": {
+            "displayName": "runtime",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-3925956882": {
+            "displayName": "kubernetes(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-613298458": {
+            "displayName": "publish",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-617542494": {
+            "displayName": "agent-forge-verify-xpx6j.onExit",
+            "type": "Steps",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-xpx6j-964904897": {
+            "displayName": "publish(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "kind": "Workflow",
+      "metadata": {
+        "name": "agent-forge-verify-4thts",
+        "labels": {
+          "ci.opspresso.com/pipeline": "verify",
+          "ci.opspresso.com/repo": "agent-forge",
+          "ci.opspresso.com/sha": "b85637bf7925b800301e748da15c2376df10e997"
+        }
+      },
+      "spec": {
+        "arguments": {
+          "parameters": [
+            {
+              "name": "event",
+              "value": "pull_request"
+            }
+          ]
+        }
+      },
+      "status": {
+        "phase": "Succeeded",
+        "nodes": {
+          "agent-forge-verify-4thts": {
+            "displayName": "agent-forge-verify-4thts",
+            "type": "DAG",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-4thts-1020841701": {
+            "displayName": "checks",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-4thts-1658083952": {
+            "displayName": "runtime",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-4thts-271565669": {
+            "displayName": "agent-forge-verify-4thts.onExit",
+            "type": "Steps",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-4thts-375287289": {
+            "displayName": "[0]",
+            "type": "StepGroup",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-4thts-378143200": {
+            "displayName": "kubernetes",
+            "type": "Skipped",
+            "phase": "Skipped"
+          },
+          "agent-forge-verify-4thts-3823678995": {
+            "displayName": "runtime(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-4thts-3839178436": {
+            "displayName": "checks(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-4thts-4268656639": {
+            "displayName": "publish",
+            "type": "Skipped",
+            "phase": "Skipped"
+          },
+          "agent-forge-verify-4thts-873493123": {
+            "displayName": "cleanup",
+            "type": "Skipped",
+            "phase": "Skipped"
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "kind": "Workflow",
+      "metadata": {
+        "name": "agent-forge-verify-2rfkg",
+        "labels": {
+          "ci.opspresso.com/pipeline": "verify",
+          "ci.opspresso.com/repo": "agent-forge",
+          "ci.opspresso.com/sha": "b85637bf7925b800301e748da15c2376df10e997"
+        }
+      },
+      "spec": {
+        "arguments": {
+          "parameters": [
+            {
+              "name": "event",
+              "value": "pull_request"
+            }
+          ]
+        }
+      },
+      "status": {
+        "phase": "Failed",
+        "nodes": {
+          "agent-forge-verify-2rfkg": {
+            "displayName": "agent-forge-verify-2rfkg",
+            "type": "DAG",
+            "phase": "Failed"
+          },
+          "agent-forge-verify-2rfkg-1026198970": {
+            "displayName": "publish",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-2rfkg-1719350962": {
+            "displayName": "cleanup",
+            "type": "Pod",
+            "phase": "Failed"
+          },
+          "agent-forge-verify-2rfkg-2165867904": {
+            "displayName": "[0]",
+            "type": "StepGroup",
+            "phase": "Failed"
+          },
+          "agent-forge-verify-2rfkg-3134047418": {
+            "displayName": "checks",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-2rfkg-3267917537": {
+            "displayName": "publish(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-2rfkg-3431042366": {
+            "displayName": "agent-forge-verify-2rfkg.onExit",
+            "type": "Steps",
+            "phase": "Failed"
+          },
+          "agent-forge-verify-2rfkg-3480364893": {
+            "displayName": "runtime",
+            "type": "Retry",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-2rfkg-402578412": {
+            "displayName": "runtime(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-2rfkg-453940193": {
+            "displayName": "checks(0)",
+            "type": "Pod",
+            "phase": "Succeeded"
+          },
+          "agent-forge-verify-2rfkg-658251311": {
+            "displayName": "kubernetes",
+            "type": "Retry",
+            "phase": "Failed"
+          },
+          "agent-forge-verify-2rfkg-727475250": {
+            "displayName": "kubernetes(0)",
+            "type": "Pod",
+            "phase": "Failed"
+          }
+        }
+      }
+    }
+  ]
+}
