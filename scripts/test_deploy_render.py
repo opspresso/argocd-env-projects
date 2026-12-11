@@ -63,7 +63,9 @@ class Render(unittest.TestCase):
                  "disabled controller": '{app: {controller: {enabled: false}, image: {reference: %s}}}' % image,
                  "controller enabled as text": '{app: {controller: {enabled: "true"}, image: {reference: %s}}}' % image,
                  "no image": "{app: {controller: {enabled: true}}}",
-                 "empty image reference": '{app: {controller: {enabled: true}, image: {reference: ""}}}'}
+                 "empty image reference": '{app: {controller: {enabled: true}, image: {reference: ""}}}',
+                 # A number has a length too (its value), so only the !!str tag refuses it.
+                 "image reference as a number": "{app: {controller: {enabled: true}, image: {reference: 123}}}"}
         for name, program in cases.items():
             with self.subTest(name):
                 result, written = self.render(declaration(), render_jq=program)
