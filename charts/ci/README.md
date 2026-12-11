@@ -24,7 +24,7 @@ webhook payload는 참고 값입니다. checkout은 template에 고정한 저장
 Sensor는 argument가 되는 payload 값마다 filter를 둡니다. 두 commit은 40자리 hex, PR 브랜치 이름(`ref`)은 `^[A-Za-z0-9._/-]{1,255}$`, PR 번호는 0보다 큰 수만 받습니다.
 문자열 filter는 모두 `{`와 `}`를 받지 않습니다. Argo controller는 global parameter 안의 `{{...}}`를 다시 평가하므로, 중괄호가 든 브랜치 이름은 controller에서 식을 실행할 수 있기 때문입니다.
 저장소 코드를 실행하는 step의 container는 AWS 권한, Kubernetes token, credential을 받지 않습니다.
-예외는 [agent-forge-verify](#agent-forge-verify)의 `publish`(코드를 실행하지 않음)와 `kubernetes`(검사용 token)뿐입니다.
+예외는 [agent-forge-verify](#agent-forge-verify)의 `publish`(코드를 실행하지 않음)와 `kubernetes`·`cleanup`([검사 token](#검사-token))뿐입니다.
 deploy key는 이름이 `checkout`으로 시작하는 init container만 mount합니다. 다만 agent-forge의 `runtime` step은 노드 root를 얻을 수 있습니다([노드 격리](#노드-격리)).
 
 step 출력도 controller가 다시 평가합니다. Argo는 task 출력(예: `tasks.publish.outputs.parameters.image`)을 다음 step의 입력에 넣을 때
@@ -60,9 +60,30 @@ main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할
 | `checks` | `pnpm typecheck`, `pnpm lint`, `pnpm test --maxWorkers=2`, `pnpm build` | 없음 |
 | `runtime` | `pnpm build`, agent-models build, `command`·`full`·application image build, `test:identity`·`polling`·`checkpoint`·`integration`·`git`·`gitlab`·`models`·`sandbox`·`package`. 끝에 `command` image를 handoff volume에 저장 | container에는 없음. Pod 안의 privileged Docker daemon을 쓰므로 노드 root를 얻을 수 있습니다([노드 격리](#노드-격리)) |
 | `publish` | handoff의 image를 `<scratchRegistry>/agent-forge-sandbox:<Workflow 이름>`에 push하고 digest를 출력 | ServiceAccount `ci-forge-publish`(EKS Pod Identity, scratch ECR push) |
-| `kubernetes` | `publish`의 image digest로 `pnpm test:kubernetes`(CI mode) 실행 | ServiceAccount `ci-forge-kube`의 token(`agent-ci-forge`의 Role `ci-forge-check`) |
+| `kubernetes` | `publish`의 image digest로 `pnpm test:kubernetes`(CI mode) 실행 | ServiceAccount `ci-forge-kube`의 token(`agent-ci-forge`의 Role `ci-forge-check`). [검사 token](#검사-token)의 container에만 있습니다 |
 
 - `checks`와 `runtime`은 동시에 시작합니다. `publish`는 `runtime` 뒤에, `kubernetes`는 `publish` 뒤에 실행합니다.
+
+### 검사 token
+
+`kubernetes` step과 exit handler의 `cleanup` step은 ServiceAccount `ci-forge-kube`로 실행합니다. token은 volume `kube-token`에서 받습니다.
+
+- `kube-token`은 projected volume입니다. 내용은 token(1시간), `kube-root-ca.crt`의 CA, namespace입니다.
+- kubelet이 token을 그 Pod에 묶어 발급하고 만료 전에 갱신합니다. token은 Pod가 지워지면 효력을 잃습니다.
+- kubectl과 검사가 쓰는 container만 이 volume을 `/var/run/secrets/kubernetes.io/serviceaccount`에 mount합니다. 그 container는 `cleanup` init container, `kubernetes`의 main container, `cleanup` step입니다.
+- checkout init container와 Argo executor container는 이 volume을 mount하지 않습니다. executor는 같은 경로에 `ci-verify.service-account-token`을 mount합니다.
+
+template의 `automountServiceAccountToken: true`로는 token을 받을 수 없습니다. 이유는 다음과 같습니다.
+
+- Argo 4.1.6은 이 값이 false일 때만 Pod에 씁니다(`workflow/controller/workflowpod.go` `setupServiceAccount`).
+- 값을 쓰지 않은 Pod는 ServiceAccount의 `automountServiceAccountToken: false`를 따르므로 token이 없습니다.
+- token이 없으면 kubectl이 `localhost:8080`에 연결하려다 실패합니다.
+
+`scripts/ci_contract.py`가 이 규칙을 검사합니다. 검사 내용은 다음과 같습니다.
+
+- 어떤 step도 `automountServiceAccountToken`을 쓰지 않습니다.
+- Role이 묶인 ServiceAccount로 실행하는 step은 checkout을 뺀 모든 container에 1시간 이하의 token volume을 그 경로로 mount합니다.
+- 그 밖의 step과 Workflow 수준 volume에는 token volume이 없습니다.
 - `runtime`은 NodePool `ci-docker`(taint `opspresso.com/ci-docker`)에서 실행합니다. dind sidecar만 privileged이고, 검사 container는
   uid 65534로 socket(group 65534)에 접근합니다.
 - `runtime`의 checkout init container는 `opspresso/agent-models`를 agent-forge `scripts/fixtures/agent-models.ref`의 commit으로 가져옵니다.

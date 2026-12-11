@@ -531,6 +531,41 @@ contract_refuses "a task result policy that admits braces" "refuses double brace
   "$(sed "s/!s.contains('{{') \&\& !s.contains('}}')/true/" <<<"$ci")"
 contract_refuses "a task result policy that misses patches" "every create and update of a task result" \
   "$(sed '/resources: \[workflowtaskresults\]/{n;s/\[CREATE, UPDATE\]/[CREATE]/;}' <<<"$ci")"
+# $ci with each WorkflowTemplate step t for which the Python expression $1 holds changed by the statements in $2.
+# d is the step's WorkflowTemplate and steps lists the step's containers. JSON copies share nothing, so a change reaches no YAML alias of another step.
+change_steps() {
+  python3 -c '
+import json, sys, yaml
+docs = [json.loads(json.dumps(d)) for d in yaml.safe_load_all(sys.stdin) if d]
+for d in (d for d in docs if d["kind"] == "WorkflowTemplate"):
+    for t in d["spec"]["templates"]:
+        if "container" in t and eval(sys.argv[1]):
+            steps = t.get("initContainers", []) + [t["container"]]
+            exec(sys.argv[2])
+print(yaml.safe_dump_all(docs, sort_keys=False))' "$1" "$2" <<<"$ci"
+}
+kube='t.get("serviceAccountName") == "ci-forge-kube"'
+# The chart before the token volume: automountServiceAccountToken: true, which Argo leaves out of the Pod.
+automount_only=$(change_steps "$kube" '
+t["automountServiceAccountToken"] = True
+t["volumes"] = [v for v in t.get("volumes", []) if v["name"] != "kube-token"]
+for c in steps:
+    c["volumeMounts"] = [m for m in c.get("volumeMounts", []) if m["name"] != "kube-token"]')
+contract_refuses "ci-forge-kube steps that set automountServiceAccountToken: true" "which Argo never writes as true" "$automount_only"
+contract_refuses "ci-forge-kube steps without a token volume" "token reaches each container but checkout" "$automount_only"
+contract_refuses "a ci-forge-kube container without the token" "token reaches each container but checkout" \
+  "$(change_steps "$kube" 't["container"]["volumeMounts"] = [m for m in t["container"]["volumeMounts"] if m["name"] != "kube-token"]')"
+contract_refuses "the ci-forge-kube token in a checkout container" "token reaches each container but checkout" \
+  "$(change_steps "$kube" '[c.setdefault("volumeMounts", []).append({"name": "kube-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}) for c in steps if c.get("name", "").startswith("checkout")]')"
+contract_refuses "a ci-forge-kube token of more than an hour" "token reaches each container but checkout" \
+  "$(change_steps "$kube" '[x["serviceAccountToken"].update(expirationSeconds=7200) for v in t["volumes"] for x in v.get("projected", {}).get("sources", []) if "serviceAccountToken" in x]')"
+contract_refuses "a ServiceAccount token in a ci-verify step" "checks: mounts no ServiceAccount token" \
+  "$(change_steps 't["name"] == "checks"' 't.setdefault("volumes", []).append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}})')"
+token_mount='{"mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "name": "token"}'
+contract_refuses "a Workflow-level ServiceAccount token" "no Workflow-level volume projects a ServiceAccount token" \
+  "$(change_steps 't["name"] == "checks"' 'd["spec"]["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}); t["container"]["volumeMounts"].append('"$token_mount"')')"
+contract_refuses "a second, longer ci-forge-kube token in the checkout container" "token reaches each container but checkout" \
+  "$(change_steps "$kube" 't["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}); [c.setdefault("volumeMounts", []).append('"$token_mount"') for c in steps if c.get("name", "").startswith("checkout")]')"
 
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
 # inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
