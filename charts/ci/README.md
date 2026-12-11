@@ -178,7 +178,7 @@ gate와 build만 실행하고, image를 게시하거나 배포하지 않습니�
 | step | 실행하는 코드 | 자격 증명 | 노드 |
 | --- | --- | --- | --- |
 | `gate` | 없음(git, jq, kubectl) | `checkout` init container만 deploy key. 나머지 container는 `ci-release-gate` token(`agent-ci-docker`의 Workflow 읽기만) | `core-2c` |
-| `build` | 태그 commit의 Dockerfile(`RUN` 포함) | 없음. ServiceAccount `ci-release-build`(Role 없음). deploy key·AWS 권한·Kubernetes token 없음 | `ci-release`(taint `opspresso.com/ci-release`) |
+| `build` | 태그 commit의 Dockerfile(`RUN` 포함) | 없음. ServiceAccount `ci-release-build`(Role 없음). deploy key·AWS 권한·Kubernetes token 없음 | `ci-release`(taint `opspresso.com/ci-release`), Pod마다 새 노드 |
 
 gate는 commit이 통과하면 그 commit의 파일(`git archive`)과 SHA를 handoff claim에 씁니다. build는 GitHub에 접근하지 않고 이 claim에서 소스를 읽습니다.
 
@@ -219,11 +219,22 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
   - CI 노드에서 실행될 수 있는 Pod는 자격 증명이 없어야 합니다. 이런 Pod는 NodePool `ci-release`·`ci-docker`·`ci-sandboxes`의 taint(`opspresso.com/ci-release`, `opspresso.com/ci-docker`, `agent-forge/workspace`)나 모든 taint를 허용하거나, `ci-release`를 고른 Pod입니다.
     자격 증명이 없는 Pod는 `ci-release-build`로 실행하고, ServiceAccount token과 image pull Secret이 없으며, volume은 emptyDir·claim·image와 executor token뿐입니다.
   - 자격 증명이 없는 Pod는 반드시 `ci-release`를 고릅니다. 그래서 저장소 코드는 다른 pool의 노드에서 실행되지 않습니다.
+  - 자격 증명이 없는 Pod는 node label `node-restriction.kubernetes.io/ci-release-run`을 자기 Pod 이름으로 고릅니다(nodeSelector `{{pod.name}}`).
+    NodePool `ci-release`는 이 label을 `Exists`로 요구하므로 Karpenter는 그 값을 가진 새 노드를 만듭니다. 그 노드에 맞는 Pod는 그 Pod 하나뿐입니다.
+    kubelet은 `node-restriction.kubernetes.io/` label을 쓸 수 없으므로(NodeRestriction), 저장소 코드가 root를 얻어도 다음 Pod를 자기 노드로 부르지 못합니다.
+    그래서 노드 하나는 평생 저장소 코드 Pod 하나만 실행합니다. 동시 실행과 순차 실행, Argo 재시도(새 Pod 이름) 모두 새 노드를 씁니다.
+    예외: 시작 전에 사라진 `Pending` Pod는 Argo가 같은 이름으로 다시 만듭니다. 같은 시도이고 그 노드에서 실행된 코드가 없으므로 같은 노드를 써도 됩니다.
+  - 순서: terraform-env-opsp의 NodePool `ci-release` 변경(이 label의 `Exists` 요구, `consolidateAfter: 0s`)을 이 chart보다 먼저 적용합니다.
+    반대 순서이면 Karpenter가 노드를 만들지 못해 build·update가 `Pending`으로 남습니다(실행되지 않는 쪽으로 실패합니다).
+  - 비용: 저장소 코드 Pod마다 새 노드를 기다리고 image를 새로 받습니다. 쓴 노드는 다시 쓸 수 없으므로 `consolidateAfter: 0s`로 바로 지웁니다.
+    `limits.cpu: 16`은 노드 2개이므로, 쓴 노드가 지워지는 동안 재시도와 다른 실행이 겹치면 한쪽이 기다립니다.
   - privileged container와 host network·PID·IPC는 자격 증명이 없는 Pod만 씁니다. hostPath는 어떤 Pod도 쓰지 않습니다.
-  - 그 밖의 Pod는 required node affinity `karpenter.sh/nodepool In [core-2c]`로 NodePool `core-2c`에서만 실행하고, 그 taint `opspresso.com/tier`만 허용합니다.
-    `core-2c`는 플랫폼 서비스만 실행합니다(on-demand). 저장소 코드·CI·Runway tenant 앱(`general`)이 실행되는 노드에는 자격 증명을 가진 Pod가 가지 않습니다.
-    허용 목록(`In`)이므로 NodePool이 새로 생겨도 자격 증명을 가진 Pod는 그곳에 가지 않습니다.
-    CI 노드의 kubelet은 자기 노드의 pool label을 바꿀 수 있으므로 taint도 장벽입니다. 자격 증명을 가진 Pod는 CI taint를 허용하지 않습니다.
+  - 그 밖의 Pod는 required node affinity `karpenter.sh/nodepool In [core-2c]`로 NodePool `core-2c`에서만 실행합니다.
+    `core-2c`는 플랫폼 서비스만 실행합니다(on-demand). 허용 목록(`In`)이므로 CI NodePool과 Runway tenant 앱의 `general`, 새로 생기는 NodePool은 모두 제외됩니다.
+  - 그 밖의 Pod는 toleration도 `core-2c`의 taint(`opspresso.com/tier=core`)와 admission이 붙이는 NoExecute 기본값(`node.kubernetes.io/not-ready`, `unreachable`)만 가집니다.
+    kubelet은 자기 노드의 pool label은 바꿀 수 있지만 taint는 바꿀 수 없습니다. 그래서 taint가 있는 NodePool의 노드는 label을 바꿔도 자격 증명을 가진 Pod를 받지 못합니다.
+  - 남은 위험: `general`에는 taint가 없습니다. `general` 노드의 root는 자기 노드의 label을 `karpenter.sh/nodepool=core-2c`로 바꿔 자격 증명을 가진 Pod를 받을 수 있습니다.
+    막으려면 kubelet이 쓸 수 없는 label(`node-restriction.kubernetes.io/` 접두사)을 `core-2c`에 두고 그 label을 고르게 해야 합니다. 이 변경은 `core-2c` 노드를 교체합니다.
   - 자격 증명을 가진 step은 request를 작게 둡니다(container마다 cpu 50m, memory 64Mi~128Mi). `core-2c`는 노드 2개까지 늘어납니다(NodePool `limits.nodes: 2`).
     노드가 가득 차면 Karpenter가 두 번째 노드를 만들고, 두 노드가 모두 차면 Pod는 자리가 날 때까지 `Pending`으로 기다립니다.
   - executor token 외의 Secret volume은 그것이 필요한 ServiceAccount만 mount합니다. 지금은 `release-checkout-agent-forge`를 `ci-release-gate`만 mount합니다.
@@ -274,7 +285,7 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
 | step | 실행하는 코드 | 자격 증명 | 노드 |
 | --- | --- | --- | --- |
 | `fetch` | 없음(git) | `checkout` init container만 읽기 전용 deploy key(`ci-release-fetch`) | `core-2c` |
-| `update` | main의 `pnpm install`, `pnpm update-sandbox` | 없음(`ci-release-build`) | `ci-release` |
+| `update` | main의 `pnpm install`, `pnpm update-sandbox` | 없음(`ci-release-build`) | `ci-release`, Pod마다 새 노드 |
 | `propose` | 없음(python, git) | GitHub App 키(`ci-release-propose`) | `core-2c` |
 
 - `fetch`는 main을 claim `source`에 archive로 쓰고, `update`는 그 파일로 pin 파일(`sandbox/Dockerfile`, `docs/VALIDATION.md`)과 보고를 claim `pins`에 씁니다.
@@ -288,9 +299,12 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
     bot은 App bot과 이전 GitHub Actions bot(`github-actions[bot]`)입니다.
   - 그 밖에는 base에 pin을 적용한 commit을 App bot 이름으로 만들고 `git push --force-with-lease`로 branch를 바꾼 뒤 PR을 열거나 본문을 갱신합니다.
     branch가 이미 같은 pin을 가지고 있으면 push하지 않습니다.
-- push는 webhook으로 Argo verify를 시작합니다. App에는 `actions` 권한이 없어 GitHub Actions `verify.yml`을 dispatch하지 않습니다.
+- bump PR의 검사는 Argo verify입니다. push가 webhook으로 Argo verify를 시작하고, 그 결과는 commit status `argo/verify`([아래](#commit-status-argoverify))로 PR에 보고됩니다.
+  bump PR은 GitHub Actions Verify에 의존하지 않습니다. App 권한은 Contents·Pull requests·Commit statuses뿐이고 `actions` 권한이 없으므로 `verify.yml`을 dispatch하지 않습니다.
 - 필요한 것: GitHub App ID 두 개, Secrets Manager `/agent-release/github-app-key`, AppProject `ci`의 CronWorkflow 허용(argocd-env-addons).
-- GitHub Actions `sandbox-pins.yml`은 이 Workflow가 한 번 성공한 뒤 지웁니다. 두 workflow가 함께 돌면 서로의 commit을 사람의 commit으로 보지 않고 번갈아 branch를 바꿉니다.
+- 전환: 이 Workflow가 처음 성공하면 바로 agent-forge의 GitHub Actions `sandbox-pins.yml`을 PR로 지웁니다. Dependabot 설정은 그대로 둡니다.
+  두 workflow가 함께 돌면 서로의 commit을 사람의 commit으로 보지 않고 번갈아 branch를 바꿉니다.
+- CronWorkflow가 만드는 Workflow는 `workflowTemplateRef`와 `arguments`만 가지므로 policy `agent-release-workflows`가 허용합니다(k3s에서 확인).
 
 **남은 단계:** `publish`(prod ECR), `deploy`(argocd-env-apps), `verify-prod`, GitHub Release는 다음 변경에서 추가합니다.
 `release.mode: publish`는 그 변경과 dry 실행 한 번이 더 성공한 뒤 켭니다.

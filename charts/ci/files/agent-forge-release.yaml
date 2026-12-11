@@ -280,9 +280,12 @@ spec:
           # A running build must not be stopped by node consolidation.
           karpenter.sh/do-not-disrupt: "true"
       # The NodePool of this step only (terraform-env-opsp 7-eks-shared ci-release): a large disk, and a taint that only
-      # this step tolerates. Only DaemonSets that tolerate every taint run there too.
+      # this step tolerates. Only DaemonSets that tolerate every taint run there too. Each Pod gets a new node of its own:
+      # Karpenter labels a node with the run value it was launched for, and a kubelet cannot write a label of the
+      # node-restriction.kubernetes.io prefix, so no later Pod, a retry included, runs where this one ran.
       nodeSelector:
         karpenter.sh/nodepool: ci-release
+        node-restriction.kubernetes.io/ci-release-run: "{{pod.name}}"
       tolerations:
         - {key: opspresso.com/ci-release, operator: Equal, value: "true", effect: NoSchedule}
       # The Docker daemon of this Pod only: its images, containers and data end with the Pod.

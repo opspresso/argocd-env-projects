@@ -364,6 +364,8 @@ OFF_CI_NODES = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution
 # CI or Runway tenant app), an allowlist, and tolerates only its taint.
 TRUSTED_POOL = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [
     {"key": "karpenter.sh/nodepool", "operator": "In", "values": ["core-2c"]}]}]}}}
+# The node label that gives each repository code Pod a new node of its own (NodePool ci-release requires it with Exists).
+RUN_LABEL = "node-restriction.kubernetes.io/ci-release-run"
 CORE_TOLERATIONS = [{"key": "opspresso.com/tier", "operator": "Equal", "value": "core", "effect": "NoSchedule"}]
 for (ns, name), template in templates.items():
     spec = template["spec"]
@@ -403,8 +405,10 @@ for (ns, name), template in templates.items():
                 f for c in containers(t) for f in c.get("envFrom", []) if "secretRef" in f]
             check(f"{name}/{t['name']}: no container reads a Secret through env", not secret_env)
             if pool or any(x.get("key") != "opspresso.com/tier" for x in t.get("tolerations", [])):
-                check(f"{name}/{t['name']}: a step on NodePool ci-release runs as ci-release-build, with emptyDir and claim volumes only",
-                      account == "ci-release-build" and pool == "ci-release" and not t.get("affinity")
+                check(f"{name}/{t['name']}: a step on NodePool ci-release runs as ci-release-build, with emptyDir and claim volumes only, "
+                      "on a node of its own",
+                      account == "ci-release-build" and not t.get("affinity")
+                      and t.get("nodeSelector") == {"karpenter.sh/nodepool": "ci-release", RUN_LABEL: "{{pod.name}}"}
                       and t["tolerations"] == [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
                       and all("emptyDir" in v or "claim" in v for v in mounted + [volumes[x["name"]] for x in t.get("volumes", [])]))
             else:
@@ -571,6 +575,10 @@ if pods_policy:
           and variables.get("onTrustedPool", "").endswith(flat("""nodeSelectorTerms.all(term,
             has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'In'
             && has(e.values) && size(e.values) > 0 && e.values.all(p, p in variables.trustedPools)))""")))
+    check(f"{POLICY}: every other Pod tolerates only the core-2c taint and the NoExecute defaults",
+          variables.get("coreTolerationsOnly") == flat("""!has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
+            && ((t.key == 'opspresso.com/tier' && has(t.value) && t.value == 'core' && (!has(t.operator) || t.operator == 'Equal'))
+            || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute')))"""))
     check(f"{POLICY}: a credential-free Pod runs as ci-release-build with emptyDir, claim and image volumes and the executor token, "
           "and no image pull Secret",
           variables.get("executorToken") == "'ci-release.service-account-token'" and variables.get("credentialFree") == flat("""
@@ -579,6 +587,10 @@ if pods_policy:
             && (!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || has(v.persistentVolumeClaim)
             || has(v.image) || (v.name == 'exec-sa-token' && has(v.secret) && v.secret.secretName == variables.executorToken)))
             && (!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)"""))
+    check(f"{POLICY}: a credential-free Pod selects a node of its own, the run label equal to its Pod name",
+          variables.get("ownNode") == flat(f"""
+            has(object.spec.nodeSelector) && '{RUN_LABEL}' in object.spec.nodeSelector
+            && object.spec.nodeSelector['{RUN_LABEL}'] == object.metadata.name"""))
     check(f"{POLICY}: a Pod on ci-release selects it, and host access is privileged containers or the host network, PID or IPC",
           variables.get("onRelease") == flat("""
             has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
@@ -603,15 +615,17 @@ if pods_policy:
     check(f"{POLICY}: only Workflows ci-status and agent-forge-sandbox-pins mount the App key",
           mounted_by <= {(ns, n) for ns in release_namespaces for n in (STATUS, "agent-forge-sandbox-pins")})
     validations = [flat(v["expression"]) for v in policy["spec"]["validations"]]
-    check(f"{POLICY}: refuses a credential on ci-release, a credential Pod without the affinity, a Secret for another account, "
-          "Secrets in projected volumes and env, placement by name and ephemeral containers", len(validations) == 10
-          and validations[:5] == ["!variables.mayRunOnCiNodes || variables.credentialFree", "variables.credentialFree || variables.onTrustedPool",
-                                  "!variables.credentialFree || variables.onRelease", "!variables.hostAccess || variables.credentialFree",
+    check(f"{POLICY}: refuses a credential on ci-release, a credential Pod without the affinity or with another toleration, "
+          "repository code on a used node, a Secret for another account, Secrets in projected volumes and env, placement by name and ephemeral containers",
+          len(validations) == 12
+          and validations[:7] == ["!variables.mayRunOnCiNodes || variables.credentialFree", "variables.credentialFree || variables.onTrustedPool",
+                                  "variables.credentialFree || variables.coreTolerationsOnly", "!variables.credentialFree || variables.onRelease",
+                                  "!variables.credentialFree || variables.ownNode", "!variables.hostAccess || variables.credentialFree",
                                   "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"]
-          and validations[8:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",
+          and validations[10:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",
                                   "!has(request.subResource) || request.subResource != 'ephemeralcontainers'"]
-          and "variables.secretReaders[v.secret.secretName]" in validations[5] and "!has(x.secret)" in validations[6]
-          and "secretKeyRef" in validations[7] and "secretRef" in validations[7])
+          and "variables.secretReaders[v.secret.secretName]" in validations[7] and "!has(x.secret)" in validations[8]
+          and "secretKeyRef" in validations[9] and "secretRef" in validations[9])
 
 
 def one_policy(name):

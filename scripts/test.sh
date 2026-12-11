@@ -817,6 +817,20 @@ contract_refuses "a release Pod policy that only warns" "agent-release-pods: den
   "$(sed '/^  policyName: agent-release-pods$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
 contract_refuses "a release Pod policy that ignores a toleration of every taint" "or every taint, or selects ci-release" \
   "$(sed "s/: (has(t.operator) \&\& t.operator == 'Exists')))/: false))/" <<<"$ci")"
+contract_refuses "a release build without a node of its own" "on a node of its own" \
+  "$(change_steps 't["name"] == "build"' 't["nodeSelector"].pop("node-restriction.kubernetes.io/ci-release-run")')"
+contract_refuses "a pins update on a node that other runs share" "on a node of its own" \
+  "$(pins_step update 't["nodeSelector"]["node-restriction.kubernetes.io/ci-release-run"] = "shared"')"
+contract_refuses "a pins update on a run label that a kubelet can write" "on a node of its own" \
+  "$(pins_step update 'v = t["nodeSelector"].pop("node-restriction.kubernetes.io/ci-release-run"); t["nodeSelector"]["opspresso.com/ci-release-run"] = v')"
+contract_refuses "a release Pod policy without the node of its own" "repository code on a used node" \
+  "$(sed '/variables.credentialFree || variables.ownNode/d' <<<"$ci")"
+contract_refuses "a release Pod policy that accepts any run value" "the run label equal to its Pod name" \
+  "$(sed "s/\['node-restriction.kubernetes.io\/ci-release-run'\] == object.metadata.name/['node-restriction.kubernetes.io\/ci-release-run'] != ''/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits a credential Pod tolerating any tier" "tolerates only the core-2c taint" \
+  "$(sed "s/t.key == 'opspresso.com\/tier' \&\& has(t.value) \&\& t.value == 'core' \&\& //" <<<"$ci")"
+contract_refuses "a release Pod policy without the toleration rule" "or with another toleration" \
+  "$(sed '/variables.credentialFree || variables.coreTolerationsOnly/d' <<<"$ci")"
 contract_refuses "a release Pod policy that admits credentials on NodePool general" "allows NodePool core-2c only" \
   "$(sed "s/expression: \"\['core-2c'\]\"/expression: \"['core-2c', 'general']\"/" <<<"$ci")"
 contract_refuses "a release Pod policy that admits ephemeral containers" "ephemeral containers" \
@@ -1109,7 +1123,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(url.path)
         with open(REQUESTS, "a") as f:
-            f.write(json.dumps({"method": self.command, "path": path, "body": body}) + "\n")
+            f.write(json.dumps({"method": self.command, "path": path, "body": body,
+                                "auth": self.headers.get("Authorization")}) + "\n")
         state = json.load(open(STATE))
         route = (self.command, path)
         if route[0] == "POST" and path.endswith("/access_tokens"):
@@ -1233,6 +1248,11 @@ if pins_run "$main" '[]'; then
   expect "propose opens the pull request with the report fenced, without backticks or mentions" "node 2 \(was 1\) 'x' @[^s]+someone" "$body"
   refuse "propose mentions nobody" "@someone" "$body"
   expect "propose revokes its token at the end" '"DELETE /installation/token"\]$' "$(requests)"
+  expect "propose asks for one token: agent-forge alone, contents and pull_requests write only" \
+    '^\[\["/app/installations/7654321/access_tokens",\{"repositories":\["agent-forge"\],"permissions":\{"contents":"write","pull_requests":"write"\}\}\]\]$' \
+    "$(requests '[.[] | select(.path | endswith("/access_tokens")) | [.path, .body]]')"
+  expect "propose calls the repository, reads its bot and revokes with that token only" '^\["Bearer ghs_stubtoken"\]$' \
+    "$(requests '[.[] | select(.path | startswith("/repos/") or . == "/installation/token" or startswith("/users/")) | .auth] | unique')"
 else
   fail "propose pushes the bump commit on main as the App bot ($(cat "$pins_dir/out"))"
 fi

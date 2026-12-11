@@ -141,9 +141,14 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   the build Pod can reach the executor token. Admission policy `agent-release-pods` enforces the placement: a Pod that may run on
   a CI node (it tolerates the taint of `ci-release`, `ci-docker` or `ci-sandboxes`, or every taint, or selects `ci-release`) is
   credential-free (`ci-release-build`, no token, no image pull Secret, only `emptyDir`, claim and image volumes and the executor
-  token) and selects `ci-release`; only a credential-free Pod is privileged or uses the host network, PID or IPC; no Pod mounts a
+  token) and selects `ci-release` and the node label `node-restriction.kubernetes.io/ci-release-run` equal to its own Pod name
+  (`{{pod.name}}`; NodePool `ci-release` in terraform-env-opsp requires that label with `Exists`, so Karpenter starts a new
+  node per Pod, and a kubelet cannot write the label: each node runs one repository code Pod in its life); only a
+  credential-free Pod is privileged or uses the host network, PID or IPC; no Pod mounts a
   host path; every other Pod has the required node affinity `karpenter.sh/nodepool In [core-2c]` (an allowlist: core-2c runs
-  platform services only, while `general` runs Runway tenant apps) and tolerates only the core taint `opspresso.com/tier`;
+  platform services only, while `general` runs Runway tenant apps) and tolerates only the core taint `opspresso.com/tier=core`
+  and the NoExecute defaults (a kubelet cannot change its taints, but can change its Pool label: node root on the untainted
+  `general` can relabel its node into the allowlist);
   a Secret volume goes only to the account in `secretReaders`; and no Pod reads a Secret through env or a projected volume, is
   placed by `nodeName`, or gets an ephemeral container. Policy `agent-release-workflows` keeps each Workflow there to
   `workflowTemplateRef` (name only) and `arguments` (parameters with `name`, `value` and `default` only and no double brace;

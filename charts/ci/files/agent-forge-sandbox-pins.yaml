@@ -142,10 +142,12 @@ spec:
     - name: update
       activeDeadlineSeconds: 1200
       # Repository code and its dependencies run here: no Role, no token, no key. Policy agent-release-pods admits this
-      # Pod on NodePool ci-release only as ci-release-build with emptyDir and claim volumes.
+      # Pod on NodePool ci-release only as ci-release-build with emptyDir and claim volumes, on a new node of its own
+      # (the run label, as in the release build).
       serviceAccountName: ci-release-build
       nodeSelector:
         karpenter.sh/nodepool: ci-release
+        node-restriction.kubernetes.io/ci-release-run: "{{pod.name}}"
       tolerations:
         - {key: opspresso.com/ci-release, operator: Equal, value: "true", effect: NoSchedule}
       volumes:
