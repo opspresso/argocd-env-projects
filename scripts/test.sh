@@ -524,6 +524,54 @@ contract_refuses "token Pods kept after they fail" "Pod deleted when it ends" \
 contract_refuses "the Docker step on a shared NodePool" "on NodePool ci-docker" \
   "$(sed 's|karpenter.sh/nodepool: ci-docker|karpenter.sh/nodepool: gha-runners|' <<<"$ci")"
 
+# The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
+# inside the Pod and records each copy to the scratch registry. The Pod paths move into a temporary directory.
+publish_dir=$(mktemp -d)
+mkdir -p "$publish_dir/bin"
+cat > "$publish_dir/bin/crane" <<'STUB'
+#!/bin/sh
+case "$1" in
+  auth) cat > /dev/null ;;
+  registry) exec sleep 30 ;;
+  catalog | push) ;;
+  manifest) printf '%s' "$MANIFEST" ;;
+  copy) echo "$3" >> "$PUBLISH/copied" ;;
+  digest)
+    case "$2" in
+      127.0.0.1:*) echo sha256:staged ;;
+      *) if [ -f "$PUBLISH/copied" ]; then echo sha256:staged; else echo MANIFEST_UNKNOWN >&2; exit 1; fi ;;
+    esac ;;
+esac
+STUB
+printf '#!/bin/sh\necho 1024\n' > "$publish_dir/bin/stat"
+chmod +x "$publish_dir/bin/crane" "$publish_dir/bin/stat"
+publish_script=$(yq '.spec.templates[] | select(.name == "publish") | .container.args[0]' charts/ci/files/agent-forge-verify.yaml)
+publish() {
+  local run="$publish_dir/run"; rm -rf "$run"; mkdir -p "$run/handoff" "$run/auth" "$run/out" "$run/tmp" "$run/stage"
+  printf x > "$run/handoff/command.tar"; printf x > "$run/auth/password"
+  # A placeholder first: $run itself may be under /tmp.
+  sed -e 's|/handoff/|@run@/handoff/|g; s|/auth/|@run@/auth/|g; s|/out/|@run@/out/|g; s|/tmp/|@run@/tmp/|g; s| /stage| @run@/stage|g' \
+    -e "s|@run@|$run|g" <<<"${2:-$publish_script}" > "$run/script.sh"
+  (cd "$run" && PATH="$publish_dir/bin:$PATH" PUBLISH=$run MANIFEST=$1 REGISTRY=registry.example/agent-ci TAG=run-1 \
+    sh -eu script.sh > log 2>&1) && [ -f "$run/copied" ] && cat "$run/out/image"
+}
+manifest() {
+  printf '{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":1,"digest":"sha256:c"},"layers":[%s]}' "$1"
+}
+layer='{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":1,"digest":"sha256:a"}'
+if [ "$(publish "$(manifest "$layer")")" = "registry.example/agent-ci/agent-forge-sandbox@sha256:staged" ]; then
+  pass "publish copies a checked image to the scratch registry"; else fail "publish copies a checked image to the scratch registry"; fi
+publish_refuses() {
+  if publish "$(manifest "$2")" "${3:-}" > /dev/null || [ -f "$publish_dir/run/copied" ] || ! grep -q "not in the image itself" "$publish_dir/run/log"; then
+    fail "publish refuses $1 before the scratch registry"; else pass "publish refuses $1 before the scratch registry"; fi
+}
+publish_refuses "a layer with urls" \
+  '{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":1,"digest":"sha256:a","urls":["http://example.invalid/l"]}'
+publish_refuses "a foreign layer" '{"mediaType":"application/vnd.docker.image.rootfs.foreign.diff.tar.gzip","size":1,"digest":"sha256:a"}'
+publish_refuses "a non-distributable OCI layer" \
+  '{"mediaType":"application/vnd.oci.image.layer.nondistributable.v1.tar+gzip","size":1,"digest":"sha256:a"}'
+rm -rf "$publish_dir"
+
 if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.
   if argo lint --offline charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml >/dev/null; then

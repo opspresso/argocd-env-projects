@@ -62,9 +62,11 @@ main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할
   이 파일이 없거나 40자리 commit SHA가 아니면 `runtime`이 실패합니다.
 - `publish`는 고정한 image(`amazon/aws-cli`, `crane`)만 실행하고 저장소 코드를 실행하지 않습니다. deploy key도 mount하지 않습니다.
   Pod Identity agent(169.254.170.23:80)에는 이 step의 Pod만 나갈 수 있습니다(NetworkPolicy `ci-publish`).
-- `publish`는 layer를 모두 담은 image만 게시합니다. `runtime`의 저장소 코드가 handoff의 archive를 바꿀 수 있으므로 두 번 확인합니다.
-  push 전에는 archive의 `manifest.json`, push 뒤에는 registry의 manifest를 읽습니다. `urls`가 있는 layer나 foreign·non-distributable
-  media type의 layer가 있으면 실패하고 image digest를 출력하지 않습니다. 그런 layer는 image를 실행하는 노드가 다른 주소에서 받아 오기 때문입니다.
+- `publish`는 layer를 모두 담은 image만 게시합니다. `urls`가 있는 layer는 image를 실행하는 노드가 그 주소에서 받아 오기 때문입니다.
+  archive는 `runtime`의 저장소 코드가 쓰고, crane은 그 `manifest.json`을 Go로 읽습니다(key 대소문자 무시, link 따라감). 그래서 archive를
+  글자로 검사하면 crane과 다르게 읽을 수 있습니다. `publish`는 Pod 안의 registry(`crane registry serve`)에 먼저 push하고, crane이 만든
+  manifest에 `urls`가 없고 media type이 `docker save`의 세 가지뿐일 때만 그 image를 scratch ECR로 복사합니다. 아니면 실패하고 ECR에는
+  아무것도 올리지 않습니다. 이 registry는 upload를 메모리에 두므로 image가 크면 `publish`가 메모리 한도(2Gi)로 실패합니다.
 - handoff volume(PVC)은 Workflow가 끝나면 성공·실패와 관계없이 지웁니다(`volumeClaimGC: OnWorkflowCompletion`).
 - 모든 step의 Pod는 끝나면 성공·실패와 관계없이 지웁니다(`podGC: OnPodCompletion`). `kubernetes` step의 ServiceAccount token은 Pod에
   묶여 있어 Pod와 함께 효력을 잃습니다. step의 출력은 Loki에서 읽습니다.
@@ -74,9 +76,9 @@ main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할
 ### 노드 격리
 
 `runtime` step의 저장소 코드는 privileged dind daemon에 container를 만들 수 있으므로 노드의 root 권한을 얻을 수 있습니다. 그래서 이 step은
-NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-shared`). 이 pool의 taint는 `runtime` step만 허용합니다.
+NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-shared`). CI step 중에는 `runtime`만 이 pool의 taint를 허용합니다.
 자격 증명을 가진 step(`publish`, `kubernetes`)과 GitHub Actions runner(`gha-runners`)는 이 노드에서 실행하지 않습니다.
-`scripts/ci_contract.py`가 privileged step만 이 pool에 있는지 확인합니다.
+`scripts/ci_contract.py`가 privileged step만 이 pool에 있는지 확인합니다. 모든 taint를 허용하는 DaemonSet은 이 노드에서도 실행합니다.
 
 노드 root로 얻을 수 있는 것은 다음과 같습니다.
 
@@ -84,6 +86,13 @@ NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-sha
 - executor token `ci-verify.service-account-token`. Argo 4.1.6은 executor token을 Secret에서만 mount하므로 만료되지 않는 token입니다.
   이 token의 권한은 `agent-ci-docker`의 `workflowtaskresults` 생성·수정뿐입니다.
 - 노드 역할(다른 pool의 노드와 같은 역할)
+- 이 노드의 DaemonSet Pod token. eks-demo에서 모든 taint를 허용하는 DaemonSet과 그 token의 권한은 다음과 같습니다(2026-12-11 확인).
+  - `addon-alloy/alloy`: 모든 namespace의 Pod 읽기
+  - `addon-prometheus/prometheus-node-exporter`: 없음
+  - `kube-system/efs-csi-node`: 모든 Node 읽기와 수정(label·taint 포함), CSINode 읽기
+
+  `efs-csi-node`의 Node 수정 권한으로 다른 노드의 label과 taint를 바꿀 수 있습니다. 이 노드에는 EFS volume이 필요 없으므로 이
+  DaemonSet을 `ci-docker`에서 빼는 것은 argocd-env-addons에서 따로 다룹니다.
 
 ### PR의 Kubernetes 검사
 

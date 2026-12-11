@@ -33,8 +33,8 @@ repositories:
         checkoutKeyKey: /k8s/common/agent-ci-checkout/agent-models
     kubernetesCheck: true
 # The namespace of the Workflows that run a privileged Docker daemon (Pod Security privileged). Only the dind sidecar of
-# their Docker step is privileged; the WorkflowTemplate places that step on NodePool ci-docker, whose taint no other Pod
-# tolerates. Their WorkflowTemplates name this namespace (scripts/ci_contract.py compares them).
+# their Docker step is privileged; the WorkflowTemplate places that step on NodePool ci-docker, whose taint no other step
+# or workload tolerates (only DaemonSets that tolerate every taint). Their WorkflowTemplates name this namespace (scripts/ci_contract.py compares them).
 docker:
   namespace: agent-ci-docker
 # The ECR prefix of the CI scratch repositories (argocd-env-addons env: agent_ci.scratch_registry), for example

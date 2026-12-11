@@ -3,11 +3,11 @@
 # - checks: type check, lint, unit tests, build. Repository code; no credential.
 # - runtime: the Docker checks (PostgreSQL, Docker Sandboxes, the packaged app) against a Docker daemon of its own Pod
 #   (privileged dind sidecar). Repository code, every Dockerfile RUN included; through the daemon it can gain root on
-#   its node, so it runs on NodePool ci-docker, whose nodes hold nothing else. No AWS identity, no Kubernetes token in
-#   its containers. Only its checkout init containers mount the read-only deploy keys. It saves the command Sandbox
-#   image to the handoff volume.
+#   its node, so it runs on NodePool ci-docker, which runs no other step (charts/ci README, node isolation). No AWS
+#   identity, no Kubernetes token in its containers. Only its checkout init containers mount the read-only deploy
+#   keys. It saves the command Sandbox image to the handoff volume.
 # - publish: pushes that image to the scratch registry. The only step with AWS (ServiceAccount ci-forge-publish, Pod
-#   Identity); it runs pinned images and no repository code.
+#   Identity); it runs pinned images and no repository code, and refuses an image with a layer outside the image.
 # - kubernetes: the Kubernetes check of the Sandbox provider on eks-demo, in agent-ci-forge, with the token of
 #   ci-forge-kube (Role ci-forge-check there). Admission policy agent-ci-forge-sandboxes confines the Pods it starts.
 #   One run at a time (mutex). Pull requests run it only when ci-settings kubernetes-on-pull-request is "true".
@@ -215,7 +215,7 @@ spec:
           # A running check must not be stopped by node consolidation.
           karpenter.sh/do-not-disrupt: "true"
       # The NodePool of this step only (terraform-env-opsp 7-eks-shared ci-docker): a large disk, and a taint that no
-      # other Pod tolerates, so the node of this privileged daemon holds no credential of another step or workload.
+      # other step or workload tolerates. Only DaemonSets that tolerate every taint run there too (charts/ci README).
       nodeSelector:
         karpenter.sh/nodepool: ci-docker
       tolerations:
@@ -379,6 +379,9 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: out
           emptyDir: {sizeLimit: 1Mi}
+        # The blobs of the registry inside the Pod: at most the archive size.
+        - name: stage
+          emptyDir: {sizeLimit: 5Gi}
       container:
         image: gcr.io/go-containerregistry/crane/debug:v0.22.1
         command: [/busybox/sh, -euc]
@@ -392,28 +395,43 @@ spec:
             crane auth login "${REGISTRY%%/*}" --username AWS --password-stdin < /auth/password
             rm -f /auth/password
             image="$REGISTRY/agent-forge-sandbox:$TAG"
-            # The image must carry every layer itself. A layer with urls, or of a foreign or non-distributable media type,
-            # makes the node that runs the image fetch it from another address. docker save writes such layers in
-            # LayerSources of manifest.json, which crane push turns into urls. The runtime step runs repository code and
-            # can rewrite this archive, so the manifest in the registry is checked again after the push.
-            tar -xOf "$archive" manifest.json > /tmp/archive-manifest.json
-            if grep -Eq '"LayerSources"|"urls"|rootfs\.foreign\.|\.nondistributable\.' /tmp/archive-manifest.json; then
-              echo "the image archive has a layer that is not in the archive"; exit 1
+            # The image must carry every layer itself: a layer with urls makes the node that runs the image fetch it
+            # from that address. The runtime step runs repository code and writes this archive. crane reads its
+            # manifest.json with Go (keys match in any case, links are followed), so a text check of the archive can
+            # disagree with crane. The check reads the manifest that crane makes, in a registry inside this Pod, and
+            # the image goes to the scratch registry only after it passes. That registry holds each upload in memory
+            # until it completes, and crane uploads several layers at once: an image too large for the memory limit
+            # fails here (1.5 GiB was enough for a 700 MB archive with a 300 MB layer). Its output goes to a file: a
+            # background process that holds the step's output would keep the step from ending.
+            crane registry serve --address 127.0.0.1:5000 --disk /stage > /tmp/stage.log 2>&1 &
+            stage_pid=$!
+            trap 'kill "$stage_pid" 2> /dev/null || true' EXIT
+            staged=127.0.0.1:5000/image:check
+            tries=0
+            until crane catalog 127.0.0.1:5000 > /dev/null 2>&1; do
+              tries=$((tries + 1))
+              [ "$tries" -lt 30 ] || { cat /tmp/stage.log >&2; exit 1; }
+              sleep 1
+            done
+            crane push "$archive" "$staged"
+            digest=$(crane digest "$staged")
+            crane manifest "$staged" > /tmp/manifest.json
+            # crane wrote this manifest, so its keys are exact. docker save layers have these media types only.
+            if grep -q '"urls"' /tmp/manifest.json || grep -o '"mediaType":"[^"]*"' /tmp/manifest.json | grep -vqxF \
+              -e '"mediaType":"application/vnd.docker.distribution.manifest.v2+json"' \
+              -e '"mediaType":"application/vnd.docker.container.image.v1+json"' \
+              -e '"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip"'; then
+              echo "the image has a layer that is not in the image itself"; cat /tmp/manifest.json; exit 1
             fi
-            digest=$(crane digest --tarball "$archive")
             # The tag is immutable; a retried step finds its own image.
             if existing=$(crane digest "$image" 2> /tmp/registry-error); then
               [ "$existing" = "$digest" ] || { echo "$image holds another image"; exit 1; }
             else
               grep -Eq 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found' /tmp/registry-error || { cat /tmp/registry-error >&2; exit 1; }
-              crane push "$archive" "$image"
+              crane copy "$staged" "$image"
             fi
             actual=$(crane digest "$image")
-            [ "$actual" = "$digest" ] || { echo "pushed digest $actual differs from the archive's $digest"; exit 1; }
-            crane manifest "$REGISTRY/agent-forge-sandbox@$actual" > /tmp/pushed-manifest.json
-            if grep -Eq '"urls"|rootfs\.foreign\.|\.nondistributable\.' /tmp/pushed-manifest.json; then
-              echo "the pushed image has a layer that is not in the registry"; exit 1
-            fi
+            [ "$actual" = "$digest" ] || { echo "pushed digest $actual differs from the checked image $digest"; exit 1; }
             printf '%s/agent-forge-sandbox@%s' "$REGISTRY" "$actual" > /out/image
             echo "Pushed $image ($actual)"
         env:
@@ -422,12 +440,13 @@ spec:
           - {name: TAG, value: "{{workflow.name}}"}
         securityContext: *unprivileged
         resources:
-          requests: {cpu: 100m, memory: 256Mi}
-          limits: {memory: 1Gi}
+          requests: {cpu: 100m, memory: 512Mi, ephemeral-storage: 5Gi}
+          limits: {memory: 2Gi}
         volumeMounts:
           - {name: handoff, mountPath: /handoff, readOnly: true}
           - {name: auth, mountPath: /auth}
           - {name: out, mountPath: /out}
+          - {name: stage, mountPath: /stage}
       outputs:
         parameters:
           - name: image
