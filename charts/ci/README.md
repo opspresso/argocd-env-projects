@@ -228,7 +228,9 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
 - executor token(`ci-release.service-account-token`)은 Argo 4.1.6이 build Pod의 init·wait container에도 mount합니다. 이 token의 권한은 이 namespace의 WorkflowTaskResult create·patch뿐입니다.
   - `ci-release` 노드의 root는 이 token으로 어떤 릴리즈 Workflow의 step 결과든 바꿔 보고할 수 있습니다. policy `agent-ci-task-results`는 그 결과의 `{{`·`}}`와 output artifact를 거부합니다.
   - 그래서 step 출력을 읽는 step은 없습니다. 모든 step은 태그를 Workflow parameter에서 받고, build는 gate가 claim에 쓴 소스와 commit을 씁니다. build는 자기 image를 어차피 제어합니다.
-- 자격 증명은 SecretStore `agent-release`로만 읽습니다. 이 store는 역할 `agent-release-secrets`로 Secrets Manager `/agent-release/checkout-agent-forge`만 읽습니다(terraform-env-opsp).
+- 자격 증명은 비밀값마다 다른 SecretStore로 읽습니다. 각 store의 역할(terraform-env-opsp)은 그 비밀값 하나만 읽습니다.
+  - SecretStore `agent-release`: 역할 `agent-release-secrets`, Secrets Manager `/agent-release/checkout-agent-forge`
+  - SecretStore `agent-release-github-app`(commit status와 함께 렌더링): 역할 `agent-release-github-app`, `/agent-release/github-app-key`
   ClusterSecretStore `secrets-manager`는 이 namespace를 허용하지 않습니다. 이 경로는 그 store의 `/k8s/*` 밖에 있습니다.
 - **trust의 한계:** 역할 `agent-release-secrets`의 trust는 External Secrets controller의 역할(`pod-role--external-secrets`)입니다. 그래서 trust는 SecretStore를 구분하지 못합니다.
   controller가 처리하는 어느 namespace의 SecretStore든 이 역할을 지정할 수 있습니다.
@@ -237,10 +239,12 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
     - AppProject `projects`: `app-*` namespace의 모든 namespaced 종류
     - Argo CD local account `mcp`: 모든 project에서 application을 만들고 sync합니다.
     - cluster admin
-  - admission policy `agent-release-secret-stores`는 위 주체 모두에 적용됩니다. controller가 이 역할을 assume하게 하는 객체를 `agent-release`의 SecretStore로만 허용합니다.
+  - admission policy `agent-release-secret-stores`는 위 주체 모두에 적용됩니다. 표 `storeOf`가 역할마다 그 역할을 쓸 수 있는 SecretStore 하나(namespace/이름)를 정합니다.
+    `agent-release-secrets`는 `agent-release/agent-release`, `agent-release-github-app`은 `agent-release/agent-release-github-app`이고, 그 store도 다른 역할 없이 그 역할 하나만 가져야 합니다.
+    새 역할은 표에 한 줄만 더합니다.
     - 확인하는 필드는 External Secrets 2.15 CRD의 AWS 역할 필드 전부입니다: store의 `provider.aws.role`·`additionalRoles`, generator `ECRAuthorizationToken`·`STSSessionToken`의 `role`, `ClusterGenerator`의 같은 두 spec.
-    - ClusterSecretStore, 다른 namespace의 SecretStore, 이 역할을 쓰는 generator는 거부합니다.
-    - 역할 문자열에 역할 이름이 들어 있으면(대소문자, partition, path, 앞뒤 공백·줄바꿈과 무관) 이 역할로 봅니다. `release.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
+    - ClusterSecretStore, 표에 없는 store, 이 역할을 쓰는 generator는 거부합니다.
+    - 역할 문자열에 역할 이름이 들어 있으면(대소문자, partition, path, 앞뒤 공백·줄바꿈과 무관) 이 역할로 봅니다. `release.secretsRoleArn`이나 `githubApp.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
     - 이 policy는 릴리즈 mode와 관계없이 항상 렌더링합니다. 릴리즈를 꺼도 IAM 역할과 그 trust는 남기 때문입니다.
   - `scripts/ci_contract.py`도 이 chart가 SecretStore를 `agent-release`에만 두는지 검사합니다.
 - 이 namespace의 checkout key는 `agent-ci-docker`의 key와 다른 읽기 전용 deploy key입니다(`/agent-release/checkout-agent-forge`).
@@ -284,6 +288,8 @@ kubectl -n agent-ci-docker get workflows \
 
 GitHub App의 ID 두 개(`githubApp.id`, `githubApp.installationId`)가 있으면 verify 결과를 PR의 commit status `argo/verify`로 보고합니다.
 릴리즈가 렌더링될 때만 동작합니다. App 개인 키가 `agent-release`에만 있기 때문입니다.
+App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.secretsRoleArn`(`agent-release-github-app`, terraform-env-opsp)으로 읽습니다.
+그 역할과 Secrets Manager `/agent-release/github-app-key`가 있어야 합니다. 키는 `scripts/agent-release-app-key.sh <PEM 파일>`로 넣습니다.
 
 | 단계 | 위치 | 하는 일 | 권한 |
 | --- | --- | --- | --- |
@@ -391,7 +397,7 @@ argocd-env-addons가 이 chart를 배포합니다.
   `apiServer.cidrs`, `scratchRegistry`는 argocd-env-addons `env/eks-demo.yaml`에서 `helm.valuesObject`로 받습니다.
   namespace `agent-ci`는 `CreateNamespace=true`로 만들고, label `pod-security.kubernetes.io/enforce: baseline`은 `managedNamespaceMetadata`가 붙입니다.
   릴리즈 값 `release.registry`, `release.secretsRoleArn`도 같은 방법으로 받습니다([릴리즈](#릴리즈)).
-  commit status 값 `githubApp.id`, `githubApp.installationId`, `githubApp.workflowsUrl`도 같은 방법으로 받습니다([commit status](#commit-status-argoverify)).
+  commit status 값 `githubApp.id`, `githubApp.installationId`, `githubApp.secretsRoleArn`, `githubApp.workflowsUrl`도 같은 방법으로 받습니다([commit status](#commit-status-argoverify)).
 - namespace `agent-ci-docker`, `agent-ci-forge`, `agent-release`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
   Argo CD가 지우지 않습니다.
 - AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`·`agent-release`와 ValidatingAdmissionPolicy·

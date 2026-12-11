@@ -79,6 +79,9 @@ githubApp:
   id: ""
   installationId: ""
   privateKeyKey: /agent-release/github-app-key
+  # IAM role agent-release-github-app (terraform-env-opsp demo/7-eks-shared): SecretStore agent-release-github-app
+  # assumes it and reads the private key only. Required with both IDs.
+  secretsRoleArn: ""
   # The Argo Workflows UI (https://workflows.<host>): the link of each commit status. Empty: no link.
   workflowsUrl: ""
 # The cluster DNS Service IP (kube-dns). EKS Auto Mode answers DNS there instead of from kube-system Pods.

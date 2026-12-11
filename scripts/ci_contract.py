@@ -465,22 +465,29 @@ for (ns, name), template in templates.items():
           all(c["resources"]["requests"].get("cpu") and c["resources"]["requests"].get("memory")
               and c["resources"]["limits"].get("memory") for t in steps for c in containers(t)))
 
-# The release namespace: its own SecretStore, which only it names, and Roles that read the verify evidence only.
+# The release namespace: a SecretStore for each secret, which only it names, and Roles that read the verify evidence only.
+# Each store assumes the role of its one secret (terraform-env-opsp): agent-release the checkout key, agent-release-github-app
+# the App key. STORE_ROLES is the table of policy agent-release-secret-stores, store by store.
+STORE_ROLES = {"agent-release": "agent-release-secrets", "agent-release-github-app": "agent-release-github-app"}
+STORE_SECRETS = {"release-checkout-agent-forge": "agent-release", "release-github-app": "agent-release-github-app"}
 stores = objects("SecretStore")
-check("a SecretStore exists only in the release namespace",
-      sorted(namespace(s) for s in stores) == sorted(release_namespaces))
+check("a SecretStore exists only in the release namespace, one for each secret",
+      all(namespace(s) in release_namespaces and s["metadata"]["name"] in STORE_ROLES for s in stores)
+      and len({s["metadata"]["name"] for s in stores}) == len(stores) and bool(stores) == bool(release_namespaces))
 for store in stores:
     aws = store["spec"]["provider"]["aws"]
-    check(f"{namespace(store)}/{store['metadata']['name']}: assumes role agent-release-secrets with the controller's identity",
-          aws.get("service") == "SecretsManager" and str(aws.get("role", "")).endswith(":role/agent-release-secrets")
-          and "auth" not in aws)
+    role = STORE_ROLES.get(store["metadata"]["name"], "?")
+    check(f"{namespace(store)}/{store['metadata']['name']}: assumes role {role} alone with the controller's identity",
+          sorted(store["spec"]["provider"]) == ["aws"] and aws.get("service") == "SecretsManager"
+          and str(aws.get("role", "")).endswith(f":role/{role}") and "auth" not in aws and "additionalRoles" not in aws)
 for es in objects("ExternalSecret"):
     ref = es["spec"]["secretStoreRef"]
     keys = [d["remoteRef"]["key"] for d in es["spec"].get("data", [])]
     label = f"{namespace(es)}/{es['metadata']['name']}"
     if namespace(es) in release_namespaces:
-        check(f"{label}: reads /agent-release/ through the namespace's SecretStore",
-              ref == {"kind": "SecretStore", "name": "agent-release"} and keys and all(k.startswith("/agent-release/") for k in keys))
+        check(f"{label}: reads one /agent-release/ secret through the SecretStore of that secret",
+              ref == {"kind": "SecretStore", "name": STORE_SECRETS.get(es["metadata"]["name"])} and len(keys) == 1
+              and keys[0].startswith("/agent-release/"))
     else:
         check(f"{label}: reads through ClusterSecretStore secrets-manager, never /agent-release/",
               ref == {"kind": "ClusterSecretStore", "name": "secrets-manager"} and not any(k.startswith("/agent-release/") for k in keys))
@@ -629,10 +636,13 @@ if stores_policy:
             ? [variables.generator.ecrAuthorizationTokenSpec.role] : [])
             + (has(variables.generator.stsSessionTokenSpec) && has(variables.generator.stsSessionTokenSpec.role)
             ? [variables.generator.stsSessionTokenSpec.role] : [])""")
-          and variables.get("releaseRole") == "variables.roles.exists(r, r.lowerAscii().contains('agent-release-secrets'))")
-    check(f"{STORES_POLICY}: admits the role only in a SecretStore of the release namespace",
-          [flat(v["expression"]) for v in spec["validations"]] == [flat("""!variables.releaseRole || (request.kind.group == 'external-secrets.io'
-            && request.kind.kind == 'SecretStore' && request.namespace == 'agent-release')""")])
+          and variables.get("storeOf") == "{" + ", ".join(f"'{r}': 'agent-release/{s}'" for s, r in STORE_ROLES.items()) + "}"
+          and variables.get("named") == "variables.storeOf.filter(n, variables.roles.exists(r, r.lowerAscii().contains(n)))")
+    check(f"{STORES_POLICY}: admits each role of the table only as the one role of its own SecretStore",
+          [flat(v["expression"]) for v in spec["validations"]] == [flat("""size(variables.named) == 0
+            || (request.kind.group == 'external-secrets.io' && request.kind.kind == 'SecretStore'
+            && size(variables.named) == 1 && size(variables.roles) == 1
+            && request.namespace + '/' + object.metadata.name == variables.storeOf[variables.named[0]])""")])
 check("no ServiceAccount or template of the release namespace has an image pull Secret", not any(
     a.get("imagePullSecrets") for a in objects("ServiceAccount") if namespace(a) in release_namespaces) and not any(
     "imagePullSecrets" in json.dumps(t) for (ns, _), t in templates.items() if ns in release_namespaces))

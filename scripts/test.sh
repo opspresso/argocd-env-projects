@@ -615,7 +615,8 @@ ci_set=(--namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiSer
   --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
   --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-forge
   --set release.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-secrets
-  --set githubApp.id=123456 --set githubApp.installationId=7654321 --set githubApp.workflowsUrl=https://workflows.example.dev)
+  --set githubApp.id=123456 --set githubApp.installationId=7654321 --set githubApp.workflowsUrl=https://workflows.example.dev
+  --set githubApp.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-github-app)
 ci=$(helm template ci charts/ci "${ci_set[@]}")
 fails "the CI webhook host is required" "hooks.host is required" \
   helm template ci charts/ci "${ci_set[@]}" --set hooks.host=
@@ -630,6 +631,8 @@ fails "the release needs its secrets role" "release.secretsRoleArn is required" 
   helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=
 fails "the release secrets role is the one the store policy pins" "must name role agent-release-secrets" \
   helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=arn:aws:iam::123456789012:role/other
+fails "the App key role is the one the store policy pins" "must name role agent-release-github-app" \
+  helm template ci charts/ci "${ci_set[@]}" --set githubApp.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-secrets
 fails "the release publishes to the ECR repository agent-forge only" "release.registry must be" \
   helm template ci charts/ci "${ci_set[@]}" --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
 fails "the release has no publish mode yet" "release.mode must be off or dry" \
@@ -646,7 +649,7 @@ refuse "nothing of the release renders in mode off" 'agent-release' "$(without_s
 expect "the SecretStore pin renders before the registry, since the role outlives the release" \
   '^  name: agent-release-secret-stores$' "$no_registry"
 expect "the SecretStore pin renders in mode off" '^  name: agent-release-secret-stores$' "$mode_off"
-refuse "commit status renders only with both App IDs" 'ci-status|release-github-app' \
+refuse "commit status renders only with both App IDs" 'ci-status|(^|[^-/])release-github-app|name: agent-release-github-app' \
   "$(helm template ci charts/ci "${ci_set[@]}" --set githubApp.installationId=)"
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
@@ -766,7 +769,7 @@ contract_refuses "the release build on the pull request NodePool" "on NodePool c
   "$(sed 's|karpenter.sh/nodepool: ci-release|karpenter.sh/nodepool: ci-docker|' <<<"$ci")"
 contract_refuses "a ServiceAccount token in the release build" "build: mounts no ServiceAccount token" \
   "$(change_steps 't["name"] == "build"' 't["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}})')"
-contract_refuses "a release secret through the ClusterSecretStore" "through the namespace's SecretStore" \
+contract_refuses "a release secret through the ClusterSecretStore" "through the SecretStore of that secret" \
   "$(sed '/name: release-checkout-agent-forge$/,/name: agent-release$/{s/kind: SecretStore/kind: ClusterSecretStore/;s/name: agent-release$/name: secrets-manager/;}' <<<"$ci")"
 contract_refuses "the release SecretStore in a namespace that runs pull request code" "SecretStore exists only in the release namespace" \
   "$(sed '/^kind: SecretStore$/,/^spec:/s/namespace: agent-release/namespace: agent-ci-docker/' <<<"$ci")"
@@ -827,12 +830,20 @@ contract_refuses "a SecretStore policy that misses additional roles" "finds the 
 contract_refuses "a SecretStore policy that misses the ClusterGenerator role" "finds the role in every AWS role field" \
   "$(sed '/stsSessionTokenSpec.role)$/,+1d' <<<"$ci")"
 contract_refuses "a SecretStore policy that misses a role with whitespace around it" "finds the role in every AWS role field" \
-  "$(sed "s/r.lowerAscii().contains('agent-release-secrets')/r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role\/(.*\/)?agent-release-secrets\$')/" <<<"$ci")"
+  "$(sed "s/r.lowerAscii().contains(n)/r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role\/(.*\/)?' + n + '\$')/" <<<"$ci")"
 contract_refuses "a release Workflow policy that admits braces in arguments" "parameter arguments without a double brace" \
   "$(sed "s/\&\& (!has(p.value) || (!p.value.contains('{{') \&\& !p.value.contains('}}')))//" <<<"$ci")"
 contract_refuses "a release Workflow policy that admits artifact arguments" "parameter arguments without a double brace" \
   "$(sed "s/variables.spec.arguments.all(k, k == 'parameters')/true/" <<<"$ci")"
-contract_refuses "a SecretStore policy that admits a ClusterSecretStore" "admits the role only in a SecretStore" \
+contract_refuses "the App key read through the checkout key's store" "through the SecretStore of that secret" \
+  "$(sed '/^  name: release-github-app$/,/^---/s/name: agent-release-github-app$/name: agent-release/' <<<"$ci")"
+contract_refuses "the App key store with the checkout key role as well" "assumes role agent-release-github-app alone" \
+  "$(sed '/^  name: agent-release-github-app$/,/^---/s/^\(      role: .*\)$/\1\n      additionalRoles: [arn:aws:iam::123456789012:role\/agent-release-secrets]/' <<<"$ci")"
+contract_refuses "a SecretStore policy that lets a store name two roles" "the one role of its own SecretStore" \
+  "$(sed 's/ \&\& size(variables.roles) == 1//' <<<"$ci")"
+contract_refuses "a SecretStore policy that swaps the stores of the roles" "finds the role in every AWS role field" \
+  "$(sed "s|'agent-release-secrets': 'agent-release/agent-release', 'agent-release-github-app': 'agent-release/agent-release-github-app'|'agent-release-secrets': 'agent-release/agent-release-github-app', 'agent-release-github-app': 'agent-release/agent-release'|" <<<"$ci")"
+contract_refuses "a SecretStore policy that admits a ClusterSecretStore" "the one role of its own SecretStore" \
   "$(sed "s/&& request.kind.kind == 'SecretStore'//" <<<"$ci")"
 
 # The gate of agent-forge-release on a local repository: kubectl prints $WORKFLOWS, the live verify Workflows of

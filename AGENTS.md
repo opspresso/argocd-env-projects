@@ -147,13 +147,16 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   placed by `nodeName`, or gets an ephemeral container. Policy `agent-release-workflows` keeps each Workflow there to
   `workflowTemplateRef` (name only) and `arguments` (parameters with `name`, `value` and `default` only and no double brace;
   an update may add only `shutdown` or `suspend`). Policy
-  `agent-release-secret-stores` admits a store or generator that names role `agent-release-secrets` (every AWS role field of the
-  External Secrets 2.15 CRDs; any role string that contains the name) only as a SecretStore of the release
-  namespace; it renders whatever the release mode. AppProject `ci` must admit the three policies and their bindings by name. The namespace reads its credentials through its own SecretStore `agent-release`
+  `agent-release-secret-stores` has a table of each release secrets role and its one SecretStore (`agent-release-secrets`:
+  `agent-release/agent-release`; `agent-release-github-app`: `agent-release/agent-release-github-app`) and admits a store or
+  generator that names a role of the table (every AWS role field of the External Secrets 2.15 CRDs; any role string that
+  contains the name) only as that store, with that role alone; it renders whatever the release mode. AppProject `ci` must admit the three policies and their bindings by name. The namespace reads its credentials through its own SecretStore `agent-release`
   (role `agent-release-secrets`, Secrets Manager `/agent-release/checkout-agent-forge` only), never through ClusterSecretStore `secrets-manager`, and no other
   namespace names that store or those paths. `scripts/ci_contract.py` checks these rules, and `scripts/test.sh` runs the gate script
   against `tests/ci/verify-workflows.json` with a kubectl stub.
-- Commit status `argo/verify` renders with the release when `githubApp.id` and `githubApp.installationId` are set. EventSource
+- Commit status `argo/verify` renders with the release when `githubApp.id` and `githubApp.installationId` are set; SecretStore
+  `agent-release-github-app` reads the App key with role `githubApp.secretsRoleArn` (`agent-release-github-app`), and
+  `scripts/agent-release-app-key.sh` stores the key. EventSource
   `ci-workflows` (`ci-watch`: get, list and watch Workflows in the verify namespaces) and Sensor `ci-status` (`ci-status-sensor`: create
   Workflows in the release namespace) run in `agent-ci`; every Role in `agent-ci` grants Argo resources only. The EventSource has two
   label-filtered ADD sources per verify namespace (`<namespace>-started` on `ci.opspresso.com/pipeline=verify`, `<namespace>-completed`

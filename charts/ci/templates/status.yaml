@@ -1,5 +1,7 @@
 {{- if include "ci.status" . }}
+{{- if not (regexMatch "^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-github-app$" .Values.githubApp.secretsRoleArn) }}{{ fail "githubApp.secretsRoleArn must name role agent-release-github-app: policy agent-release-secret-stores pins that name" }}{{ end }}
 {{- $ns := .Values.release.namespace }}
+{{- $region := index (splitList "." .Values.release.registry) 3 }}
 {{- $verify := list .Release.Namespace }}
 {{- if include "ci.docker" . }}{{ $verify = append $verify .Values.docker.namespace }}{{ end }}
 {{- /* The repositories (owner/name) whose verify Workflows run in each namespace. */}}
@@ -27,6 +29,20 @@ data:
   repositories: {{ range $i, $repo := .Values.repositories }}{{ if $i }} {{ end }}{{ $repo.owner }}/{{ $repo.name }}={{ include "ci.repoNamespace" (dict "root" $ "repo" $repo) }}{{ end }}
   workflows-url: {{ .Values.githubApp.workflowsUrl | quote }}
 ---
+# The store of the App private key alone: role agent-release-github-app reads that secret only, and policy
+# agent-release-secret-stores admits the role in this store only. The checkout key stays in store agent-release.
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: agent-release-github-app
+  namespace: {{ $ns }}
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: {{ $region | quote }}
+      role: {{ .Values.githubApp.secretsRoleArn | quote }}
+---
 # The App private key (Workflow ci-status only, admission policy agent-release-pods).
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
@@ -37,7 +53,7 @@ spec:
   refreshInterval: 1h
   secretStoreRef:
     kind: SecretStore
-    name: agent-release
+    name: agent-release-github-app
   target:
     name: release-github-app
   data:
