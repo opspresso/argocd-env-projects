@@ -261,6 +261,33 @@ dry 실행 전에 terraform-env-opsp `demo/7-eks-shared`(역할 `agent-release-s
 - 개인 키는 출력하지 않고 명령줄 인자로도 넘기지 않습니다. 같은 이름의 secret이나 deploy key가 이미 있으면 아무것도 만들지 않고 멈춥니다.
 - 값은 기본 key `aws/secretsmanager`로 암호화합니다. 역할 `agent-release-secrets`에는 다른 KMS key 권한이 없습니다.
 
+### Sandbox pin 갱신
+
+GitHub App이 설정되면(아래 [commit status](#commit-status-argoverify)의 조건) CronWorkflow `agent-forge-sandbox-pins`가 매일 00:17 UTC에
+agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리는 bump PR을 만듭니다. GitHub Actions `sandbox-pins.yml`을 대신합니다.
+새 major·언어 계열·0.x minor는 `held:`로 보고만 하고 적용하지 않습니다. 실행은 한 번에 하나입니다.
+
+| step | 실행하는 코드 | 자격 증명 | 노드 |
+| --- | --- | --- | --- |
+| `fetch` | 없음(git) | `checkout` init container만 읽기 전용 deploy key(`ci-release-fetch`) | CI NodePool 밖 |
+| `update` | main의 `pnpm install`, `pnpm update-sandbox` | 없음(`ci-release-build`) | `ci-release` |
+| `propose` | 없음(python, git) | GitHub App 키(`ci-release-propose`) | CI NodePool 밖 |
+
+- `fetch`는 main을 claim `source`에 archive로 쓰고, `update`는 그 파일로 pin 파일(`sandbox/Dockerfile`, `docs/VALIDATION.md`)과 보고를 claim `pins`에 씁니다.
+- 두 claim은 `ci-release` 노드에 붙었던 적이 있으므로 `propose`는 그 내용을 그대로 믿지 않습니다.
+  - base commit은 40자리 SHA이고 GitHub에서 main이거나 main의 조상이어야 합니다.
+  - 각 파일은 symlink가 아닌 일반 파일, 1 MiB 이하, UTF-8이어야 합니다. 없으면 실패합니다(PR을 닫지 않습니다).
+  - 보고는 PR 본문의 code block에 넣고, backtick과 `@` mention을 무력화합니다.
+- `propose`는 agent-forge 하나에 `contents: write`, `pull_requests: write`만 가진 token을 받고, 끝나면 폐기합니다.
+  - pin이 main과 같으면 열린 bump PR에 댓글을 달고 닫은 뒤 branch를 지웁니다.
+  - bump branch `chore/bump-sandbox-pins`에 bot이 아닌 사람의 commit이 있으면(merge commit 포함) branch와 PR을 건드리지 않습니다.
+    bot은 App bot과 이전 GitHub Actions bot(`github-actions[bot]`)입니다.
+  - 그 밖에는 base에 pin을 적용한 commit을 App bot 이름으로 만들고 `git push --force-with-lease`로 branch를 바꾼 뒤 PR을 열거나 본문을 갱신합니다.
+    branch가 이미 같은 pin을 가지고 있으면 push하지 않습니다.
+- push는 webhook으로 Argo verify를 시작합니다. App에는 `actions` 권한이 없어 GitHub Actions `verify.yml`을 dispatch하지 않습니다.
+- 필요한 것: GitHub App ID 두 개, Secrets Manager `/agent-release/github-app-key`, AppProject `ci`의 CronWorkflow 허용(argocd-env-addons).
+- GitHub Actions `sandbox-pins.yml`은 이 Workflow가 한 번 성공한 뒤 지웁니다. 두 workflow가 함께 돌면 서로의 commit을 사람의 commit으로 보지 않고 번갈아 branch를 바꿉니다.
+
 **남은 단계:** `publish`(prod ECR), `deploy`(argocd-env-apps), `verify-prod`, GitHub Release는 다음 변경에서 추가합니다.
 `release.mode: publish`는 그 변경과 dry 실행 한 번이 더 성공한 뒤 켭니다.
 

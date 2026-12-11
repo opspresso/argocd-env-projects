@@ -7,7 +7,9 @@
 ---
 {{ .Files.Get "files/agent-forge-release.yaml" }}
 {{- end }}
-{{- if include "ci.status" . }}
+{{- if include "ci.githubApp" . }}
 ---
 {{ .Files.Get "files/ci-status.yaml" }}
+---
+{{ .Files.Get "files/agent-forge-sandbox-pins.yaml" }}
 {{- end }}

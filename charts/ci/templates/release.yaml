@@ -180,8 +180,16 @@ spec:
     requests.cpu: "6"
     requests.memory: 12Gi
     limits.memory: 24Gi
+    {{- if include "ci.githubApp" . }}
+    # With the GitHub App, one sandbox pins run (update 1 CPU / 2Gi) and the small ci-status Pods share the Pod quota.
+    # Claims: the release's handoff (2Gi), and the pins' source and pins (1Gi each). A run over the quota waits: Argo
+    # creates its Pod or claim when there is room.
+    persistentvolumeclaims: "3"
+    requests.storage: 4Gi
+    {{- else }}
     persistentvolumeclaims: "1"
     requests.storage: 2Gi
+    {{- end }}
     services.loadbalancers: "0"
     services.nodeports: "0"
 ---
@@ -302,7 +310,7 @@ spec:
       expression: "'ci-release.service-account-token'"
     # The Secrets of this namespace and the ServiceAccounts that may mount them.
     - name: secretReaders
-      expression: "{'release-checkout-agent-forge': ['ci-release-gate']{{ if include "ci.status" . }}, 'release-github-app': ['ci-status']{{ end }}}"
+      expression: "{'release-checkout-agent-forge': ['ci-release-gate'{{ if include "ci.githubApp" . }}, 'ci-release-fetch'{{ end }}]{{ if include "ci.githubApp" . }}, 'release-github-app': ['ci-status', 'ci-release-propose']{{ end }}}"
     - name: credentialFree
       expression: >-
         has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-build'

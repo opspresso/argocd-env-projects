@@ -649,7 +649,7 @@ refuse "nothing of the release renders in mode off" 'agent-release' "$(without_s
 expect "the SecretStore pin renders before the registry, since the role outlives the release" \
   '^  name: agent-release-secret-stores$' "$no_registry"
 expect "the SecretStore pin renders in mode off" '^  name: agent-release-secret-stores$' "$mode_off"
-refuse "commit status renders only with both App IDs" 'ci-status|(^|[^-/])release-github-app|name: agent-release-github-app' \
+refuse "commit status and the sandbox pins render only with both App IDs" 'ci-status|(^|[^-/])release-github-app|name: agent-release-github-app|sandbox-pins' \
   "$(helm template ci charts/ci "${ci_set[@]}" --set githubApp.installationId=)"
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
@@ -717,8 +717,8 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}
 subjects: [{kind: ServiceAccount, name: ci-verify, namespace: agent-ci}]')"
 contract_refuses "status Workflows kept for a week" "kept 10 minutes after success" \
   "$(sed 's/secondsAfterSuccess: 600$/secondsAfterSuccess: 3600/' <<<"$ci")"
-contract_refuses "the App key for the build too" "the one ServiceAccount that needs it" \
-  "$(sed "s/'release-github-app': \['ci-status'\]/'release-github-app': ['ci-status', 'ci-release-build']/" <<<"$ci")"
+contract_refuses "the App key for the build too" "goes to the ServiceAccounts that need it" \
+  "$(sed "s/'release-github-app': \['ci-status', 'ci-release-propose'\]/'release-github-app': ['ci-status', 'ci-release-propose', 'ci-release-build']/" <<<"$ci")"
 contract_refuses "a watch Role that reads Pods" "ci-watch: get, list, watch on Workflows" \
   "$(sed '/^  name: ci-watch$/,/^---/s/resources: \[workflows\]/resources: [workflows, pods]/' <<<"$ci")"
 contract_refuses "a Role in agent-ci outside the Argo API" "no Pod here reaches another Pod's token" \
@@ -740,6 +740,18 @@ contract_refuses "the API token in the container with the App key" "the App key 
   "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"].append(dict(t["initContainers"][0]["volumeMounts"][1]))')"
 contract_refuses "a status run without its commit mutex" "one Workflow per commit at a time" \
   "$(change_steps 'd["metadata"]["name"] == "ci-status"' 'd["spec"].pop("synchronization")')"
+pins_step() { change_steps "d[\"metadata\"][\"name\"] == \"agent-forge-sandbox-pins\" and t[\"name\"] == \"$1\"" "$2"; }
+contract_refuses "the deploy key in the pins update" "with emptyDir and claim volumes only" \
+  "$(pins_step update 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
+contract_refuses "the App key in the pins fetch" "the App key reaches the propose container only" \
+  "$(pins_step fetch 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}})')"
+contract_refuses "a pins propose that may run on a CI node" "keeps off the CI NodePools" "$(pins_step propose 't.pop("affinity")')"
+contract_refuses "a pins update that can change the source" "update reads the source and writes the pins" \
+  "$(pins_step update 't["container"]["volumeMounts"][1].pop("readOnly")')"
+contract_refuses "the checkout key for the build too" "goes to the ServiceAccounts that need it" \
+  "$(sed "s/\['ci-release-gate', 'ci-release-fetch'\]/['ci-release-gate', 'ci-release-fetch', 'ci-release-build']/" <<<"$ci")"
+contract_refuses "a CronWorkflow that runs two at a time" "the only CronWorkflow starts the sandbox pins" \
+  "$(sed 's/^  concurrencyPolicy: Forbid$/  concurrencyPolicy: Allow/' <<<"$ci")"
 kube='t.get("serviceAccountName") == "ci-forge-kube"'
 # The chart before the token volume: automountServiceAccountToken: true, which Argo leaves out of the Pod.
 automount_only=$(change_steps "$kube" '
@@ -1023,9 +1035,10 @@ status_post() {
   port=$(cat "$status_dir/port")
   printf '{"repository":"opspresso/agent-forge","sha":"%s","state":"success","description":"Verify passed","target_url":"https://w/x"}' \
     "$SHA_A" > "$status_dir/status.json"
-  sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|; s|/work/status.json|$status_dir/status.json|" \
-    <<<"$status_post" > "$status_dir/post.py"
-  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I "$status_dir/post.py" > "$status_dir/out" 2>&1; code=$?
+  mkdir -p "$status_dir/lib"
+  sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|" charts/ci/files/github_app.py > "$status_dir/lib/github_app.py"
+  sed -e "s|/opt/ci|$status_dir/lib|; s|/work/status.json|$status_dir/status.json|" <<<"$status_post" > "$status_dir/post.py"
+  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I -B "$status_dir/post.py" > "$status_dir/out" 2>&1; code=$?
   kill "$pid"; wait "$pid" 2>/dev/null || true
   return $code
 }
@@ -1054,6 +1067,208 @@ if status_post 422; then fail "ci-status fails when GitHub refuses the status"; 
     "$(jq -cs 'map(.method)' "$status_dir/requests")"
 fi
 rm -rf "$status_dir"
+
+# The propose step of agent-forge-sandbox-pins against a GitHub stub that serves a local bare repository (REST and git).
+# Each case starts from main (the pins of $PIN_OLD) with the bump branch and the open pull requests that it names.
+pins_dir=$(mktemp -d)
+mkdir -p "$pins_dir/lib"
+cat > "$pins_dir/github.py" <<'STUB'
+import http.server, json, os, re, subprocess, urllib.parse
+
+REPO, STATE, REQUESTS = os.environ["REPO"], os.environ["STATE"], os.environ["REQUESTS"]
+PREFIX = "/repos/opspresso/agent-forge"
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True)
+
+
+def commit(ref):
+    result = git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def respond(self, code, body=None, raw=None):
+        self.send_response(code)
+        self.end_headers()
+        if raw is not None:
+            self.wfile.write(raw.encode())
+        elif body is not None:
+            self.wfile.write(json.dumps(body).encode())
+
+    def handle_one(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        with open(REQUESTS, "a") as f:
+            f.write(json.dumps({"method": self.command, "path": path, "body": body}) + "\n")
+        state = json.load(open(STATE))
+        route = (self.command, path)
+        if route[0] == "POST" and path.endswith("/access_tokens"):
+            return self.respond(201, {"token": "ghs_stubtoken"})
+        if route == ("DELETE", "/installation/token"):
+            return self.respond(204)
+        if route == ("GET", "/app"):
+            return self.respond(200, {"slug": "agent-ci"})
+        if route == ("GET", "/users/agent-ci[bot]"):
+            return self.respond(200, {"id": 99})
+        if not path.startswith(PREFIX):
+            return self.respond(404, {"message": "Not Found"})
+        path = path[len(PREFIX):]
+        route = (self.command, path)
+        if m := re.fullmatch(r"/compare/(.+)\.\.\.(.+)", path):
+            a, b = commit(m[1]), commit(m[2])
+            if not a or not b:
+                return self.respond(404, {"message": "Not Found"})
+            base = git("merge-base", a, b).stdout.strip()
+            status = "identical" if a == b else "ahead" if base == a else "behind" if base == b else "diverged"
+            log = git("log", "--reverse", "--format=%H%x00%an%x00%ae", f"{base}..{b}").stdout.splitlines()
+            commits = [{"sha": h, "commit": {"author": {"name": n, "email": e}}} for h, n, e in (line.split("\0") for line in log)]
+            return self.respond(200, {"status": status, "commits": commits})
+        if self.command == "GET" and path.startswith("/contents/"):
+            ref = urllib.parse.parse_qs(url.query)["ref"][0]
+            shown = git("show", f"{ref}:{path[len('/contents/'):]}")
+            return self.respond(200, raw=shown.stdout) if shown.returncode == 0 else self.respond(404, {"message": "Not Found"})
+        if self.command == "GET" and path.startswith("/git/ref/heads/"):
+            sha = commit("refs/heads/" + path[len("/git/ref/heads/"):])
+            return self.respond(200, {"object": {"sha": sha}}) if sha else self.respond(404, {"message": "Not Found"})
+        if self.command == "DELETE" and path.startswith("/git/refs/heads/"):
+            git("update-ref", "-d", "refs/heads/" + path[len("/git/refs/heads/"):])
+            return self.respond(204)
+        if route == ("GET", "/pulls"):
+            return self.respond(200, [p for p in state["pulls"] if p["state"] == "open"])
+        if route == ("POST", "/pulls"):
+            state["pulls"].append({"number": 100 + len(state["pulls"]), "state": "open", **body})
+        elif self.command == "PATCH" and (m := re.fullmatch(r"/pulls/(\d+)", path)):
+            for pull in state["pulls"]:
+                if pull["number"] == int(m[1]):
+                    pull.update(body)
+        elif not (self.command == "POST" and re.fullmatch(r"/issues/\d+/comments", path)):
+            return self.respond(404, {"message": "Not Found"})
+        json.dump(state, open(STATE, "w"))
+        return self.respond(200, {})
+
+    do_GET = do_POST = do_PATCH = do_DELETE = handle_one
+
+    def log_message(self, *args):
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+STUB
+openssl genrsa -out "$pins_dir/key" 2048 2>/dev/null
+pins_propose=$(yq 'select(.kind == "WorkflowTemplate") | .spec.templates[] | select(.name == "propose") | .container.args[0]' \
+  charts/ci/files/agent-forge-sandbox-pins.yaml)
+PERSON="Person <person@example.invalid>"
+ACTIONS="github-actions[bot] <41898283+github-actions[bot]@users.noreply.github.com>"
+APP_BOT="agent-ci[bot] <99+agent-ci[bot]@users.noreply.github.com>"
+# pins_repo <branch author or ""> <branch Dockerfile>: a bare repository with main and, for an author, the bump branch
+# (one commit of that author on main). Prints main's commit.
+pins_repo() {
+  local work="$pins_dir/work" name email
+  rm -rf "$work" "$pins_dir/origin.git"
+  git init -q -b main "$work" && mkdir -p "$work/sandbox" "$work/docs"
+  printf 'FROM node:1\n' > "$work/sandbox/Dockerfile" && printf 'node 1\n' > "$work/docs/VALIDATION.md"
+  git -C "$work" add -A && git -C "$work" -c user.name=p -c user.email=p@example.invalid commit -qm main
+  git -C "$work" switch -q -c side && git -C "$work" -c user.name=p -c user.email=p@example.invalid commit -q --allow-empty -m side
+  git -C "$work" switch -q main
+  if [ -n "$1" ]; then
+    name=${1% <*} email=${1##*<}; email=${email%>}
+    git -C "$work" switch -q -c chore/bump-sandbox-pins
+    printf '%s\n' "$2" > "$work/sandbox/Dockerfile"
+    git -C "$work" -c "user.name=$name" -c "user.email=$email" commit -qam bump
+    git -C "$work" switch -q main
+  fi
+  git clone -q --bare "$work" "$pins_dir/origin.git"
+  git -C "$pins_dir/origin.git" config uploadpack.allowAnySHA1InWant true
+  git -C "$pins_dir/origin.git" rev-parse main
+}
+# pins_run <base commit> <open pull requests as JSON>: runs propose on the files in $pins_dir/run, which the case made.
+pins_run() {
+  local run="$pins_dir/run" port pid code
+  rm -f "$pins_dir/requests" "$pins_dir/port" "$pins_dir/out"; rm -rf "$run/work"; mkdir -p "$run/work"
+  printf '%s\n' "$1" > "$run/source/commit"
+  printf '{"pulls": %s}' "$2" > "$pins_dir/state"
+  REPO="$pins_dir/origin.git" STATE="$pins_dir/state" REQUESTS="$pins_dir/requests" python3 -I "$pins_dir/github.py" > "$pins_dir/port" & pid=$!
+  until [ -s "$pins_dir/port" ]; do sleep 0.1; done
+  port=$(cat "$pins_dir/port")
+  sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$pins_dir/key|" charts/ci/files/github_app.py > "$pins_dir/lib/github_app.py"
+  # A placeholder first: $run itself may be under /tmp.
+  sed -e 's|/opt/ci|@lib@|; s|/source/|@run@/source/|g; s|/pins/|@run@/pins/|g; s|/work/|@run@/work/|g' \
+    -e "s|https://github.com/opspresso/agent-forge.git|file://$pins_dir/origin.git|; s|@lib@|$pins_dir/lib|; s|@run@|$run|g" \
+    <<<"$pins_propose" > "$pins_dir/propose.py"
+  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I -B "$pins_dir/propose.py" > "$pins_dir/out" 2>&1; code=$?
+  kill "$pid"; wait "$pid" 2>/dev/null || true
+  return $code
+}
+# pins_files <Dockerfile> [report]: the files that update wrote.
+pins_files() {
+  rm -rf "$pins_dir/run"; mkdir -p "$pins_dir/run/source" "$pins_dir/run/pins"
+  printf '%s\n' "$1" > "$pins_dir/run/pins/Dockerfile"; printf 'node 1\n' > "$pins_dir/run/pins/VALIDATION.md"
+  printf '%s\n' "${2:-node 2 (was 1)}" > "$pins_dir/run/pins/report.txt"
+}
+branch() { git -C "$pins_dir/origin.git" rev-parse -q --verify refs/heads/chore/bump-sandbox-pins || echo none; }
+requests() { jq -cs "${1:-map(.method + \" \" + .path)}" "$pins_dir/requests" 2>/dev/null || echo '[]'; }
+pins_ok() { if [ "$2" = true ]; then pass "$1"; else fail "$1 ($(cat "$pins_dir/out"); $(requests))"; fi; }
+
+main=$(pins_repo "" "")
+pins_files 'FROM node:2' 'node 2 (was 1) `x` @someone'
+if pins_run "$main" '[]'; then
+  head=$(branch)
+  ok=$([ "$(git -C "$pins_dir/origin.git" rev-parse "$head^")" = "$main" ] \
+    && [ "$(git -C "$pins_dir/origin.git" show "$head:sandbox/Dockerfile")" = 'FROM node:2' ] \
+    && [ "$(git -C "$pins_dir/origin.git" log -1 --format='%an <%ae>' "$head")" = "$APP_BOT" ] && echo true)
+  pins_ok "propose pushes the bump commit on main as the App bot" "$ok"
+  body=$(requests '[.[] | select(.method == "POST" and .path == "/repos/opspresso/agent-forge/pulls") | .body.body] | .[0]')
+  expect "propose opens the pull request with the report fenced, without backticks or mentions" "node 2 \(was 1\) 'x' @[^s]+someone" "$body"
+  refuse "propose mentions nobody" "@someone" "$body"
+  expect "propose revokes its token at the end" '"DELETE /installation/token"\]$' "$(requests)"
+else
+  fail "propose pushes the bump commit on main as the App bot ($(cat "$pins_dir/out"))"
+fi
+main=$(pins_repo "$APP_BOT" 'FROM node:2')
+pins_files 'FROM node:1'
+pins_run "$main" '[{"number": 7, "state": "open"}]' || true
+pins_ok "propose closes the pull request and deletes the branch when main is current" "$([ "$(branch)" = none ] \
+  && jq -e '.pulls[0].state == "closed"' "$pins_dir/state" > /dev/null && grep -q '"/repos/opspresso/agent-forge/issues/7/comments"' "$pins_dir/requests" && echo true)"
+main=$(pins_repo "$PERSON" 'FROM node:3')
+before=$(branch); pins_files 'FROM node:2'
+pins_run "$main" '[{"number": 7, "state": "open", "body": "mine"}]' || true
+pins_ok "propose leaves a bump branch with a person's commit alone" "$([ "$(branch)" = "$before" ] \
+  && jq -e '.pulls[0] == {"number": 7, "state": "open", "body": "mine"}' "$pins_dir/state" > /dev/null \
+  && ! grep -qE '"method": "(POST|PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" && echo true)"
+main=$(pins_repo "$ACTIONS" 'FROM node:3')
+before=$(branch); pins_files 'FROM node:2'
+pins_run "$main" '[{"number": 7, "state": "open"}]' || true
+pins_ok "propose takes over the bump branch of the GitHub Actions workflow" "$([ "$(branch)" != "$before" ] \
+  && [ "$(git -C "$pins_dir/origin.git" show "$(branch):sandbox/Dockerfile")" = 'FROM node:2' ] && echo true)"
+main=$(pins_repo "$APP_BOT" 'FROM node:2')
+before=$(branch); pins_files 'FROM node:2'
+pins_run "$main" '[{"number": 7, "state": "open"}]' || true
+pins_ok "propose keeps a bump branch that holds the pins and updates the pull request" "$([ "$(branch)" = "$before" ] \
+  && jq -e '.pulls[0].body | test("node 2")' "$pins_dir/state" > /dev/null && echo true)"
+# pins_refuses <name> <message>: propose fails with the message, changes nothing, and revokes a token it got.
+pins_refuses() {
+  if pins_run "$main" '[{"number": 7, "state": "open"}]' || ! grep -q -- "$2" "$pins_dir/out" || [ "$(branch)" != "$before" ] \
+    || grep -qE '"method": "(PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" 2>/dev/null \
+    || { [ -s "$pins_dir/requests" ] && [ "$(requests 'last | .path')" != '"/installation/token"' ]; }; then
+    fail "propose refuses $1 ($(cat "$pins_dir/out"); $(requests))"; else pass "propose refuses $1"; fi
+}
+main=$(pins_repo "$APP_BOT" 'FROM node:2'); before=$(branch)
+pins_files 'FROM node:1'; ln -sf /etc/hosts "$pins_dir/run/pins/Dockerfile"
+pins_refuses "a pin file that is a symlink" "Dockerfile"
+pins_files 'FROM node:1'; head -c 1048577 /dev/zero | tr '\0' a > "$pins_dir/run/pins/Dockerfile"
+pins_refuses "a pin file over 1 MiB" "larger than"
+pins_files 'FROM node:1'; rm "$pins_dir/run/pins/VALIDATION.md"
+pins_refuses "a missing pin file instead of closing the pull request" "VALIDATION.md"
+pins_files 'FROM node:1'
+side=$(git -C "$pins_dir/origin.git" rev-parse side)
+main=$side pins_refuses "a base commit that is not on main" "is not on main"
+rm -rf "$pins_dir"
 
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
 # inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
@@ -1116,7 +1331,8 @@ if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.
   if argo lint --offline charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml >/dev/null; then
     pass "argo lint accepts the WorkflowTemplates"; else fail "argo lint accepts the WorkflowTemplates"; fi
-  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml charts/ci/files/ci-status.yaml >/dev/null; then
+  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml charts/ci/files/ci-status.yaml \
+    charts/ci/files/agent-forge-sandbox-pins.yaml >/dev/null; then
     pass "argo lint accepts the CI WorkflowTemplates"; else fail "argo lint accepts the CI WorkflowTemplates"; fi
 else
   echo "skip argo lint (argo CLI not installed)"

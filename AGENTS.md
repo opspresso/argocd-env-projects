@@ -170,6 +170,13 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   (`secretReaders` of policy `agent-release-pods`) and posts with a one-repository `statuses: write` token that it revokes at the end.
   `scripts/test.sh` runs both containers with stubs. No account but `ci-sensor` may create, update or patch a Workflow in a verify
   namespace, and `ci-sensor` only creates (`scripts/ci_contract.py`).
+  `files/github_app.py` (ConfigMap `ci-github-app`, mounted at `/opt/ci`) holds the App calls of both App Workflows.
+- CronWorkflow `agent-forge-sandbox-pins` (with the App, daily, `concurrencyPolicy: Forbid`) runs WorkflowTemplate
+  `agent-forge-sandbox-pins`: `fetch` (`ci-release-fetch`, the read-only deploy key) archives main into claim `source`; `update`
+  (`ci-release-build` on `ci-release`) runs `pnpm update-sandbox` and writes the pin files and its report to claim `pins`; `propose`
+  (`ci-release-propose`, the App key, off the CI NodePools) runs no repository code. Both claims were on a `ci-release` node, so
+  `propose` checks that the base commit is on main through the API and reads only fixed files that are regular, at most 1 MiB and
+  UTF-8. It never drops a person's commit on the bump branch (`git push --force-with-lease`, and no change when a commit is not a bot's).
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 
