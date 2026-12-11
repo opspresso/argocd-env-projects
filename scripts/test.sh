@@ -31,6 +31,7 @@ app() {
 expect() { if grep -qE -- "$2" <<<"$3"; then pass "$1"; else fail "$1"; fi; }
 refuse() { if grep -qE -- "$2" <<<"$3"; then fail "$1"; else pass "$1"; fi; }
 fails() { local name=$1 pattern=$2; shift 2; local out; if out=$("$@" 2>&1); then fail "$name (rendered)"; elif grep -q -- "$pattern" <<<"$out"; then pass "$name"; else fail "$name ($out)"; fi; }
+same() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 ($3)"; fi; }
 
 # The deploy step renders the values with charts/delivery/files/render.jq; the fixtures must be its output.
 render() {
@@ -260,14 +261,81 @@ for name in app-delivery-arguments app-delivery-task-results; do
 done
 expect "app-delivery-arguments checks every Workflow creation" '^argoproj.io workflows CREATE$' \
   "$(policy app-delivery-arguments '.spec.matchConstraints.resourceRules[] | (.apiGroups | join(",")) + " " + (.resources | join(",")) + " " + (.operations | join(","))')"
-expect "app-delivery-arguments refuses an opening double brace in a name, value, default or enum value" \
-  "^!has\(object.spec.arguments\) \|\| !has\(object.spec.arguments.parameters\) \|\| object.spec.arguments.parameters.all\(p, \(\[p.name, has\(p.value\) \? p.value : '', has\(p.default\) \? p.default : ''\] \+ \(has\(p.enum\) \? p.enum : \[\]\)\) .all\(s, !s.contains\('\{\{'\)\)\)$" \
-  "$(policy app-delivery-arguments '.spec.validations[].expression')"
+# One validation per rule, each with its own message: the expression of each message, exactly.
+rules() {
+  local name=$1; shift
+  same "$name has one validation per rule" "$(($# / 2))" "$(policy "$name" '.spec.validations | length')"
+  while [ $# -gt 0 ]; do
+    same "$name: $1" "$2" "$(policy "$name" ".spec.validations[] | select(.message == \"$1\") | .expression")"
+    shift 2
+  done
+}
+rules app-delivery-arguments \
+  "Workflow arguments in app-delivery contain no double braces. Agent Runway sends user text base64-encoded." \
+  "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, ([p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : ''] + (has(p.enum) ? p.enum : [])) .all(s, !s.contains('{{')))" \
+  "Workflows in app-delivery set only workflowTemplateRef and arguments." \
+  "object.spec.all(field, field in ['workflowTemplateRef', 'arguments'])" \
+  "Workflow parameters in app-delivery give their values, not valueFrom." \
+  "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, !has(p.valueFrom))" \
+  "Workflows in app-delivery pass no artifacts." \
+  "!has(object.spec.arguments) || !has(object.spec.arguments.artifacts) || size(object.spec.arguments.artifacts) == 0"
 expect "app-delivery-task-results checks every task result write" '^argoproj.io workflowtaskresults CREATE,UPDATE$' \
   "$(policy app-delivery-task-results '.spec.matchConstraints.resourceRules[] | (.apiGroups | join(",")) + " " + (.resources | join(",")) + " " + (.operations | join(","))')"
-expect "app-delivery-task-results refuses double braces in parameters, the output and the exit code" \
-  "^2 .*p.name, has\(p.value\) \? p.value : '', has\(p.default\) \? p.default : '', has\(p.globalName\) \? p.globalName : ''.*object.outputs.result.*object.outputs.exitCode.*$" \
-  "$(policy app-delivery-task-results '(.spec.validations | length | tostring) + " " + ([.spec.validations[] | select(.expression | test("!s.contains\\(\x27\\{\\{\x27\\) && !s.contains\\(\x27\\}\\}\x27\\)")) | .expression] | join(" "))')"
+rules app-delivery-task-results \
+  "Task result parameters in app-delivery contain no double braces." \
+  "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, [p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : '', has(p.globalName) ? p.globalName : ''] .all(s, !s.contains('{{') && !s.contains('}}')))" \
+  "Task result output and exit code in app-delivery contain no double braces." \
+  "!has(object.outputs) || [has(object.outputs.result) ? object.outputs.result : '', has(object.outputs.exitCode) ? object.outputs.exitCode : ''] .all(s, !s.contains('{{') && !s.contains('}}'))" \
+  "Task result outputs test and live in app-delivery are true or false." \
+  "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, !(p.name in ['test', 'live']) || !has(p.value) || p.value in ['true', 'false'])" \
+  "Task result output kind in app-delivery is container or artifact." \
+  "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, p.name != 'kind' || !has(p.value) || p.value in ['container', 'artifact'])" \
+  "Task results in app-delivery carry no output artifacts." \
+  "!has(object.outputs) || !has(object.outputs.artifacts) || size(object.outputs.artifacts) == 0"
+expect "every output of the delivery steps is listed with its writers" \
+  '^app-build-v2:checkout:revision app-build-v2:check-application:test-image app-build-v2:check-application:test app-build-v2:check-application:kind app-build-v2:check-application:build-image app-build-v2:check-application:arch app-build-v2:publish-image:image app-build-v2:publish-artifact:artifact app-deploy:verify:url app-deploy-eb:verify:url app-deploy-vmss:verify:url resource-sync:write:empty env-cleanup:scan:environments env-cleanup:live:live$' \
+  "$(line all flat-outputs)"
+# Each change below breaks one rule of the delivery output contract; workflow_contract.py must refuse it.
+contract_copy=$(mktemp -d)
+delivery_contract_refuses() {
+  local name=$1 file=$2 old=$3 new=$4 pattern=$5
+  rm -rf "$contract_copy" && mkdir -p "$contract_copy/charts/delivery" "$contract_copy/scripts"
+  cp -R charts/delivery/files "$contract_copy/charts/delivery/files" && cp scripts/workflow_contract.py "$contract_copy/scripts/"
+  python3 -c 'import sys
+path, old, new = sys.argv[1:]
+text = open(path).read()
+assert text.count(old) == 1, f"{old!r} is not once in {path}"
+open(path, "w").write(text.replace(old, new))' "$contract_copy/charts/delivery/files/$file" "$old" "$new" || { fail "the output contract refuses $name (no change)"; return; }
+  fails "the output contract refuses $name" "$pattern" sh -c "cd '$contract_copy' && python3 scripts/workflow_contract.py"
+}
+delivery_contract_refuses "an output written before its check" app-build-v2.yaml \
+  "printf '%s\\n' \"\$kind\" > /work/kind" "jq -r '.build.kind' /work/runtime.json > /work/kind" "writes kind"
+delivery_contract_refuses "an unlisted output" env-cleanup.yaml \
+  "          - name: live
+            valueFrom:
+              path: /tmp/live" "          - name: live
+            valueFrom:
+              path: /tmp/live
+          - name: note
+            valueFrom:
+              path: /tmp/note" "differ from FLAT_OUTPUTS: \['env-cleanup:live:note'\]"
+delivery_contract_refuses "an unlisted writer" env-cleanup.yaml 'echo false > /tmp/live' 'echo "$objects" > /tmp/live' \
+  "differ from FLAT_OUTPUTS: \['env-cleanup:live:live'\]"
+delivery_contract_refuses "an output that is not read from a file" env-cleanup.yaml \
+  "            valueFrom:
+              path: /tmp/live" "            valueFrom:
+              expression: inputs.parameters.project" "an output not read from a file"
+delivery_contract_refuses "an output artifact" env-cleanup.yaml \
+  "      outputs:
+        parameters:
+          - name: live" "      outputs:
+        artifacts:
+          - {name: objects, path: /tmp/objects}
+        parameters:
+          - name: live" "outputs other than parameters"
+delivery_contract_refuses "a step's standard output as a result" env-cleanup.yaml \
+  "{{steps.live.outputs.parameters.live}} == false" "{{steps.live.outputs.result}} == false" "a reference to outputs.result"
+rm -rf "$contract_copy"
 expect "VM Target steps act as delivery-target" '^app-deploy-eb:deploy app-deploy-eb:verify app-remove-eb:remove app-remove-eb:verify app-deploy-vmss:deploy app-deploy-vmss:verify app-remove-vmss:remove app-remove-vmss:verify$' "$(line all delivery-target)"
 expect "app-deploy-eb verifies the native artifact before bundling" 'artifacts.py download' "$(cat charts/delivery/files/app-deploy-eb.yaml)"
 expect "app-deploy-vmss verifies the native artifact before uploading" 'artifacts.py download' "$(cat charts/delivery/files/app-deploy-vmss.yaml)"

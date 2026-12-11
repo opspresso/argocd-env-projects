@@ -63,6 +63,10 @@ class NativeArtifacts(unittest.TestCase):
         self.assertEqual(self.registry.puts, 1)
         self.assertEqual(first["size"], len(self.registry.data))
         self.assertEqual(first["sha256"], publisher.hashlib.sha256(self.registry.data).hexdigest())
+        # The artifact output is flat: admission policy app-delivery-task-results refuses an output with double braces.
+        self.assertEqual(list(first), ["format", "url", "sha256", "size"])
+        self.assertTrue(all(isinstance(value, (str, int)) for value in first.values()), first)
+        self.assertFalse({"{", "}"} & set("".join(str(value) for value in first.values())), first)
         self.registry.data = b"other content"
         with self.assertRaisesRegex(ValueError, "does not match"):
             self.publish()

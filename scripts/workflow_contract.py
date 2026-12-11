@@ -182,12 +182,74 @@ print("all encoded-readers", " ".join(readers))
 # them unquoted: an output inside quotes could close the quote.
 for task in load("app-build-v2")["spec"]["templates"][0]["dag"]["tasks"]:
     assert "'" not in task.get("when", ""), f"{task['name']}: an output inside quotes in its when expression"
+# Each checked output is written from a variable that its jq check set, so a refused value leaves no file behind.
 script = build["check-application"]["container"]["args"][0]
-for output in ("test-image", "build-image", "kind"):
-    line = next(line for line in script.splitlines() if line.rstrip().endswith(f"> /work/{output}"))
-    assert "error(" in line, f"check-application writes {output} without a check"
+for output, variable in (("test-image", "test_image"), ("build-image", "build_image"), ("kind", "kind")):
+    writes = [line.strip() for line in script.splitlines() if line.rstrip().endswith(f"> /work/{output}")]
+    assert writes == [f"printf '%s\\n' \"${variable}\" > /work/{output}"], f"check-application writes {output} other than from ${variable}"
+    check = next(line for line in script.splitlines() if line.strip().startswith(f"{variable}=$(jq "))
+    assert "error(" in check and script.index(check) < script.index(writes[0]), f"check-application writes {output} before its check"
+writes = [line.strip() for line in script.splitlines() if "/work/test;" in line or line.rstrip().endswith("> /work/test")]
+assert writes == ['if [ -n "$test_image" ]; then echo true > /work/test; else echo false > /work/test; fi'], "test is true or false"
 
 # No template puts a substitution right after another one or after a brace, so values cannot join into a new tag.
 for name in ENTRYPOINTS:
     text = (Path("charts/delivery/files") / f"{name}.yaml").read_text()
     assert not re.search(r"\}\}\{|\}\{\{|\{\{\{", text), f"{name}: a substitution next to another brace"
+
+# Admission policy app-delivery-task-results refuses a task result whose parameters hold double braces, and checks the
+# values of test, live and kind. So every output here is flat, and a step can always report what it wrote. The table
+# lists each output with its file and every line that writes the file; the comment names what makes the value flat. A
+# new output, file or writer fails here until it is listed with the same guarantee.
+FLAT_OUTPUTS = {
+    # Hexadecimal: checkout stops on any other character.
+    ("app-build-v2", "checkout", "revision"): ("/work/revision", ["printf '%s\\n' \"${REVISION}\" > /work/revision"]),
+    # An image reference that matches $image_ref (no brace), else check-application stops before it writes the file.
+    ("app-build-v2", "check-application", "test-image"): ("/work/test-image", ["printf '%s\\n' \"$test_image\" > /work/test-image"]),
+    ("app-build-v2", "check-application", "test"): ("/work/test", ['if [ -n "$test_image" ]; then echo true > /work/test; else echo false > /work/test; fi']),
+    # container or artifact, else check-application stops before it writes the file.
+    ("app-build-v2", "check-application", "kind"): ("/work/kind", ["printf '%s\\n' \"$kind\" > /work/kind"]),
+    ("app-build-v2", "check-application", "build-image"): ("/work/build-image", ["printf '%s\\n' \"$build_image\" > /work/build-image"]),
+    # amd64 or arm64: the jq check stops the step on any other platform list.
+    ("app-build-v2", "check-application", "arch"): ("/work/arch", ["printf '%s' \"$arch\" > /work/arch"]),
+    # The registry of the chart values, a checked project name and a digest that crane reads from the registry.
+    ("app-build-v2", "publish-image", "image"): ("/tmp/image", ['crane push /work/image.tar "$image" --image-refs /tmp/image',
+                                                              "printf '%s/%s@%s' \"$REGISTRY\" \"$PROJECT\" \"$actual\" > /tmp/image"]),
+    # One JSON object of a format, a URL of checked parts, a digest and a size (scripts/test_native_artifacts.py).
+    ("app-build-v2", "publish-artifact", "artifact"): ("/tmp/artifact.json", []),
+    # https:// and a host of DNS name characters: app-deploy's render checks it, target.sh checks it for the VM Targets.
+    ("app-deploy", "verify", "url"): ("/tmp/url", ["printf '%s' \"$url\" > /tmp/url"]),
+    ("app-deploy-eb", "verify", "url"): ("/tmp/url", ["printf '%s' \"$url\" > /tmp/url"]),
+    ("app-deploy-vmss", "verify", "url"): ("/tmp/url", ["printf '%s' \"$url\" > /tmp/url"]),
+    ("resource-sync", "write", "empty"): ("/work/empty", ["echo true > /work/empty", "echo false > /work/empty"]),
+    # A list of objects of two checked names (scripts/test.sh, scan).
+    ("env-cleanup", "scan", "environments"): ("/tmp/environments.json", ['echo "[$list]" > /tmp/environments.json']),
+    ("env-cleanup", "live", "live"): ("/tmp/live", ["echo true > /tmp/live", "echo true > /tmp/live", "echo false > /tmp/live"]),
+}
+outputs = {}
+for name in ENTRYPOINTS:
+    spec = load(name)["spec"]
+    # Argo captures a step's standard output only for a script template or a reference to outputs.result.
+    assert "outputs.result" not in json.dumps(spec), f"{name}: a reference to outputs.result"
+    assert not spec.get("outputs"), f"{name}: Workflow outputs"
+    for step in spec["templates"]:
+        assert "script" not in step, f"{name}:{step['name']}: a script template"
+        declared = step.get("outputs") or {}
+        assert set(declared) <= {"parameters"}, f"{name}:{step['name']}: outputs other than parameters"
+        scripts = [arg for container in [step.get("container") or {}, *step.get("initContainers", [])] for arg in container.get("args") or []]
+        for parameter in declared.get("parameters") or []:
+            key = (name, step["name"], parameter["name"])
+            assert set(parameter) <= {"name", "valueFrom", "globalName"} and set(parameter["valueFrom"]) == {"path"}, f"{key}: an output not read from a file"
+            path = parameter["valueFrom"]["path"]
+            writes = [line.strip() for script in scripts for line in script.splitlines()
+                      if re.search(rf"(?:>|--image-refs)\s*{re.escape(path)}(?![\w.-])", line)]
+            outputs[key] = (path, writes)
+differ = sorted(":".join(key) for key in outputs.keys() | FLAT_OUTPUTS.keys() if outputs.get(key) != FLAT_OUTPUTS.get(key))
+assert not differ, f"outputs or their writers differ from FLAT_OUTPUTS: {differ}"
+artifacts = (Path("charts/delivery/files") / "artifacts.py").read_text()
+assert [line.strip() for line in artifacts.splitlines() if "/tmp/artifact.json" in line] == \
+    ['Path("/tmp/artifact.json").write_text(json.dumps(artifact))'], "artifacts.py writes the artifact output other than from publish()"
+# The policy checks test, live and kind by name in every task result of the namespace: only these steps write them.
+assert {key for key in outputs if key[2] in ("test", "live", "kind")} == \
+    {("app-build-v2", "check-application", "test"), ("app-build-v2", "check-application", "kind"), ("env-cleanup", "live", "live")}
+print("all flat-outputs " + " ".join(f"{name}:{step}:{output}" for name, step, output in outputs))

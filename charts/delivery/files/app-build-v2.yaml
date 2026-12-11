@@ -197,8 +197,11 @@ spec:
             printf '%s' "$RUNTIME" > /work/runtime.json
             # The image references of agent-runway IMAGE_REFERENCE: no brace, quote, space or line break.
             image_ref='\A(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?\z'
-            jq -r --arg pattern "$image_ref" '.test.image // "" | if . == "" or (length <= 255 and test($pattern)) then . else error("test.image is not an image reference") end' /work/runtime.json > /work/test-image
-            jq -r 'if (.test.image // "") == "" then "false" else "true" end' /work/runtime.json > /work/test
+            # Each checked output is written only after its check passed: the executor reports any file that exists, and
+            # admission policy app-delivery-task-results refuses a test or kind outside its values.
+            test_image=$(jq -r --arg pattern "$image_ref" '.test.image // "" | if . == "" or (length <= 255 and test($pattern)) then . else error("test.image is not an image reference") end' /work/runtime.json)
+            printf '%s\n' "$test_image" > /work/test-image
+            if [ -n "$test_image" ]; then echo true > /work/test; else echo false > /work/test; fi
             jq -r '.test.command // ""' /work/runtime.json > /work/test.sh
             jq -r '.build.context // "."' /work/runtime.json > /work/context
             jq -r '.build.dockerfile // "Dockerfile"' /work/runtime.json > /work/dockerfile
@@ -207,8 +210,10 @@ spec:
             done
             echo "application.yaml matches the applied declaration"
 
-            jq -r '.build.kind // "container" | if . == "container" or . == "artifact" then . else error("build.kind must be container or artifact") end' /work/runtime.json > /work/kind
-            jq -r --arg pattern "$image_ref" '.build.image // "" | if . == "" or (length <= 255 and test($pattern)) then . else error("build.image is not an image reference") end' /work/runtime.json > /work/build-image
+            kind=$(jq -r '.build.kind // "container" | if . == "container" or . == "artifact" then . else error("build.kind must be container or artifact") end' /work/runtime.json)
+            build_image=$(jq -r --arg pattern "$image_ref" '.build.image // "" | if . == "" or (length <= 255 and test($pattern)) then . else error("build.image is not an image reference") end' /work/runtime.json)
+            printf '%s\n' "$kind" > /work/kind
+            printf '%s\n' "$build_image" > /work/build-image
             jq -r '.build.command // ""' /work/runtime.json > /work/build.sh
             arch=$(printf '%s' "$PLATFORMS" | jq -er 'if length == 1 and (.[0] == "linux/amd64" or .[0] == "linux/arm64") then .[0] | split("/")[1] else error("one architecture required") end')
             printf '%s' "$arch" > /work/arch

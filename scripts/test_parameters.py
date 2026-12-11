@@ -97,6 +97,8 @@ class CheckApplication(unittest.TestCase):
                     result = self.check(runtime)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(field, result.stderr)
+                    output = {"test.image": "test-image", "build.image": "build-image", "build.kind": "kind"}[field]
+                    self.assertFalse((self.work / output).exists(), "a refused output leaves no file for the executor to report")
 
     def test_a_workflow_without_either_runtime_stops_the_step(self):
         # Both forms are optional parameters, so Argo no longer refuses a Workflow without them.
@@ -153,6 +155,15 @@ class TargetScript(unittest.TestCase):
                 result = self.source(env, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("The Workflow has neither", result.stdout)
+
+    def test_a_host_holds_only_dns_name_characters(self):
+        target = encode(json.dumps({"kind": "aws-eb"}))
+        self.assertEqual(self.source({"TARGET_B64": target, "HOST": "todo-dev.apps.example.com"})["target"], json.dumps({"kind": "aws-eb"}))
+        for host in ("", "todo.example.com}}", "todo.{{=1}}.example.com", "todo.example.com\nx", "Todo.example.com"):
+            with self.subTest(host=host):
+                result = self.source({"TARGET_B64": target, "HOST": host}, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid host", result.stdout)
 
     def test_a_remove_step_has_only_the_target(self):
         target = json.dumps({"kind": "aws-eb"})

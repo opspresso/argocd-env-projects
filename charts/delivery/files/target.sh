@@ -22,6 +22,12 @@ fi
 
 printf '%s' "$PROJECT" | grep -qE '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' || { echo "Invalid project $PROJECT"; exit 1; }
 printf '%s' "$ENVIRONMENT" | grep -qE '^[a-z][a-z0-9]{1,11}$' || { echo "Invalid environment $ENVIRONMENT"; exit 1; }
+# The deploy and verify steps get HOST, and verify reports https://$HOST as its output url: only DNS name characters, so
+# that admission policy app-delivery-task-results admits it. The Target checks the full name (eb-stack.yaml Host,
+# vmss-deploy.py plan).
+if [ -n "${HOST+set}" ]; then
+  case "$HOST" in ""|*[!a-z0-9.-]*) echo "Invalid host $HOST"; exit 1 ;; esac
+fi
 printf '%s' "$TARGET" | jq -e --arg kind "$TARGET_KIND" '.kind == $kind' >/dev/null \
   || { echo "Target is not of kind $TARGET_KIND"; exit 1; }
 
