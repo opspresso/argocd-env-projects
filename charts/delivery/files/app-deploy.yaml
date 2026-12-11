@@ -70,6 +70,7 @@ spec:
             - |
               # Agent Runway sends the declaration base64-encoded (application-b64); APPLICATION holds the plain JSON of earlier releases.
               if [ -n "$APPLICATION_B64" ]; then APPLICATION=$(printf '%s' "$APPLICATION_B64" | base64 -d); fi
+              [ -n "$APPLICATION" ] || { echo "The Workflow has neither application-b64 nor application"; exit 1; }
               # The parameters name a path in the GitOps repository and the image to run: refuse anything else.
               printf '%s' "$PROJECT" | grep -qE '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' || { echo "Invalid project $PROJECT"; exit 1; }
               printf '%s' "$ENVIRONMENT" | grep -qE '^[a-z][a-z0-9]{1,11}$' || { echo "Invalid environment $ENVIRONMENT"; exit 1; }
@@ -158,6 +159,7 @@ spec:
             . /etc/delivery-scripts/http-health.sh
             # Agent Runway sends the declaration base64-encoded (application-b64); APPLICATION holds the plain JSON of earlier releases.
             if [ -n "$APPLICATION_B64" ]; then APPLICATION=$(printf '%s' "$APPLICATION_B64" | base64 -d); fi
+            [ -n "$APPLICATION" ] || { echo "The Workflow has neither application-b64 nor application"; exit 1; }
             namespace="app-${PROJECT}-${ENVIRONMENT}"
             health=$(printf '%s' "$APPLICATION" | jq -r '.runtime.health // "/health"')
             digest="${IMAGE#*@}"

@@ -13,6 +13,12 @@
 if [ -n "${TARGET_B64:-}" ]; then TARGET=$(printf '%s' "$TARGET_B64" | base64 -d); export TARGET; fi
 if [ -n "${APPLICATION_B64:-}" ]; then APPLICATION=$(printf '%s' "$APPLICATION_B64" | base64 -d); export APPLICATION; fi
 if [ -n "${ARTIFACT_B64:-}" ]; then ARTIFACT=$(printf '%s' "$ARTIFACT_B64" | base64 -d); export ARTIFACT; fi
+# Both forms are optional parameters, so a Workflow can lack both: refuse it. Only the deploy steps (which set
+# APPLICATION_B64) read the application and the artifact.
+[ -n "${TARGET:-}" ] || { echo "The Workflow has neither target-b64 nor target"; exit 1; }
+if [ -n "${APPLICATION_B64+set}" ] && { [ -z "${APPLICATION:-}" ] || [ -z "${ARTIFACT:-}" ]; }; then
+  echo "The Workflow has neither application-b64 nor application, or neither artifact-b64 nor artifact"; exit 1
+fi
 
 printf '%s' "$PROJECT" | grep -qE '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' || { echo "Invalid project $PROJECT"; exit 1; }
 printf '%s' "$ENVIRONMENT" | grep -qE '^[a-z][a-z0-9]{1,11}$' || { echo "Invalid environment $ENVIRONMENT"; exit 1; }
