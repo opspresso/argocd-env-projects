@@ -182,10 +182,12 @@ spec:
     limits.memory: 24Gi
     {{- if include "ci.githubApp" . }}
     # With the GitHub App, one sandbox pins run (update 1 CPU / 2Gi) and the small ci-status Pods share the Pod quota.
-    # Claims: the release's handoff (2Gi), and the pins' source and pins (1Gi each). A run over the quota waits: Argo
-    # creates its Pod or claim when there is room.
-    persistentvolumeclaims: "3"
-    requests.storage: 4Gi
+    # Claims: the release's handoff (2Gi), and the pins' source and pins (1Gi each), plus room for one claim of a run
+    # whose claims are still being deleted. Without that room, Argo 4.1.6 can record a refused second claim as the first
+    # and fail the pins run (volume 'pins' not found). A run over the quota waits: Argo creates its Pod or claim when
+    # there is room.
+    persistentvolumeclaims: "4"
+    requests.storage: 6Gi
     {{- else }}
     persistentvolumeclaims: "1"
     requests.storage: 2Gi

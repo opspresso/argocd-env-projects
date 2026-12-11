@@ -237,8 +237,11 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
     kubelet은 자기 노드의 pool label은 바꿀 수 있지만 taint는 바꿀 수 없습니다. 그래서 taint가 있는 NodePool의 노드는 label을 바꿔도 자격 증명을 가진 Pod를 받지 못합니다.
   - 남은 위험: `general`에는 taint가 없습니다. `general` 노드의 root는 자기 노드의 label을 `karpenter.sh/nodepool=core-2c`로 바꿔 자격 증명을 가진 Pod를 받을 수 있습니다.
     막으려면 kubelet이 쓸 수 없는 label(`node-restriction.kubernetes.io/` 접두사)을 `core-2c`에 두고 그 label을 고르게 해야 합니다. 이 변경은 `core-2c` 노드를 교체합니다.
-  - 자격 증명을 가진 step은 request를 작게 둡니다(container마다 cpu 50m, memory 64Mi~128Mi). `core-2c`는 노드 2개까지 늘어납니다(NodePool `limits.nodes: 2`).
-    노드가 가득 차면 Karpenter가 두 번째 노드를 만들고, 두 노드가 모두 차면 Pod는 자리가 날 때까지 `Pending`으로 기다립니다.
+  - 자격 증명을 가진 step은 request를 작게 둡니다. Pod 실효 request(Argo `wait` container 10m/64Mi 포함)는 `gate`·`propose` 60m/192Mi, `post`·`fetch` 60m/128Mi입니다.
+    `gate`의 memory request는 128Mi(limit 1Gi)이며 첫 dry 실행에서 실제 사용량을 잽니다.
+    `core-2c`는 m7g.large이고, 작성 시점의 여유는 약 850m CPU와 1.4Gi memory입니다. NodePool `limits.nodes: 2`이므로 노드가 가득 차면 Karpenter가 두 번째 노드를 만듭니다.
+    그 노드는 on-demand이고 `consolidateAfter: Never`이므로 남습니다. 두 노드가 모두 차면 Pod는 자리가 날 때까지 `Pending`으로 기다립니다.
+  - `core-2c`는 zone `ap-northeast-2c`뿐입니다. 그래서 `gate`·`fetch`가 먼저 쓰는 claim이 2c에 묶이고, 그 claim을 쓰는 `ci-release` step(`build`, `update`)도 2c에서만 실행합니다.
   - executor token 외의 Secret volume은 그것이 필요한 ServiceAccount만 mount합니다. 지금은 `release-checkout-agent-forge`를 `ci-release-gate`만 mount합니다.
   - projected volume과 env로 Secret을 읽지 않습니다. 노드 이름으로 Pod를 배치하지 않고, ephemeral container를 붙이지 않습니다.
   - 이 namespace의 Role은 Secret을 읽지 않고, ClusterRole을 binding하지 않습니다(`scripts/ci_contract.py`).
@@ -291,6 +294,8 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
 | `propose` | 없음(python, git) | GitHub App 키(`ci-release-propose`) | `core-2c` |
 
 - `fetch`는 main을 claim `source`에 archive로 쓰고, `update`는 그 파일로 pin 파일(`sandbox/Dockerfile`, `docs/VALIDATION.md`)과 보고를 claim `pins`에 씁니다.
+- App이 있으면 namespace quota는 claim 4개, 6Gi입니다. 릴리즈의 handoff(2Gi)와 pin의 두 claim(1Gi씩)에, 지워지는 중인 이전 실행의 claim 하나를 더한 값입니다.
+  여유가 없으면 Argo 4.1.6은 quota가 거부한 두 번째 claim을 첫 claim으로 잘못 기록하고 pin 실행을 `volume 'pins' not found`로 실패시킵니다(k3s에서 확인).
 - 두 claim은 `ci-release` 노드에 붙었던 적이 있으므로 `propose`는 그 내용을 그대로 믿지 않습니다.
   - base commit은 40자리 SHA이고 GitHub에서 main이거나 main의 조상이어야 합니다.
   - 각 파일은 symlink가 아닌 일반 파일, 1 MiB 이하, UTF-8이어야 합니다. 없으면 실패합니다(PR을 닫지 않습니다).
