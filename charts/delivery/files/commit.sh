@@ -11,6 +11,14 @@
 #    empty, so the projects ApplicationSet deletes the already empty Application and its namespace. A directory that
 #    holds app.yaml or a resource (for example from a deployment that raced in) stays.
 set -eu
+# A SOURCE file must declare something. An app.yaml that is missing, empty or only comments would replace the running
+# declaration, and Argo CD would prune the workload. Only an empty SOURCE removes TARGET. This check runs here, because
+# `if ! commit` below turns off set -e inside commit().
+if [ "${PRUNE_EMPTY:-}" != 1 ] && [ -n "${SOURCE:-}" ] && [ ! -d "$SOURCE" ] \
+  && ! grep -qvE '^[[:space:]]*(#.*|---[[:space:]]*)?$' "$SOURCE" 2>/dev/null; then
+  echo "$SOURCE declares nothing: refusing to replace $TARGET with it"
+  exit 1
+fi
 # ssh refuses a group-readable key, and the Secret volume is group-readable for fsGroup.
 install -m 0600 /var/run/delivery/deploy-key/key "$HOME/key"
 export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/delivery/known_hosts"
