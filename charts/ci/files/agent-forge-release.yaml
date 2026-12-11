@@ -140,9 +140,10 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
-          resources: &small
-            requests: {cpu: 50m, memory: 64Mi}
-            limits: {memory: 256Mi}
+          # The list holds every agent-forge verify Workflow of the last 14 days, about 130 KB each.
+          resources: &listing
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
           volumeMounts:
             - {name: work, mountPath: /work}
             - &kube-api-mount {name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
@@ -181,7 +182,9 @@ spec:
             # alpine/git has a passwd entry for nobody (65534), which ssh needs.
             - {name: HOME, value: /tmp}
           securityContext: *unprivileged
-          resources: *small
+          resources: &small
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
           volumeMounts:
             - {name: work, mountPath: /work}
             - {name: checkout-key, mountPath: /var/run/ci/checkout-key, readOnly: true}
@@ -238,9 +241,7 @@ spec:
           - *k8s-home
           - *passed
         securityContext: *unprivileged
-        resources:
-          requests: {cpu: 100m, memory: 128Mi}
-          limits: {memory: 512Mi}
+        resources: *listing
         volumeMounts:
           - {name: work, mountPath: /work}
           - *kube-api-mount
@@ -329,6 +330,7 @@ spec:
         command: [sh, -euc]
         args:
           - |
+            mkdir -p "$HOME"
             cd /work/src
             commit=$(cat /work/commit)
             for attempt in $(seq 60); do

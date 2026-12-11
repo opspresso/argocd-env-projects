@@ -230,7 +230,7 @@ dry 실행 전에 terraform-env-opsp `demo/7-eks-shared`(역할 `agent-release-s
 저장소 쪽 안내(merge 기준, Workflow 찾기, 로그 위치)는 각 저장소 README의 Validation 절에 있습니다(예: agent-plugins
 [Validation](https://github.com/opspresso/agent-plugins#validation)). 이 절과 내용을 맞춥니다.
 
-Workflow는 성공하면 7일, 실패하면 14일 남습니다. 로그는 Loki에서도 볼 수 있습니다. `agent-forge-verify`는 끝난 Pod를 바로 지우므로
+verify Workflow는 성공하면 7일, 실패하면 14일 남습니다. 릴리즈 Workflow `agent-forge-release`는 태그의 기록이므로 결과와 관계없이 30일 남습니다. 로그는 Loki에서도 볼 수 있습니다. `agent-forge-verify`는 끝난 Pod를 바로 지우므로
 그 출력은 Loki에서만 읽을 수 있습니다. merge 전에 PR head commit의 Workflow가 `Succeeded`인지 확인합니다.
 Workflow의 namespace는 이 문서 처음의 표에 있습니다.
 
@@ -290,16 +290,19 @@ argocd-env-addons가 이 chart를 배포합니다.
 - ApplicationSet `agent-ci`(`addons/eks/agent-ci.yaml`): 이 chart를 namespace `agent-ci`에 동기화합니다. 클러스터 값 `hooks.host`,
   `apiServer.cidrs`, `scratchRegistry`는 argocd-env-addons `env/eks-demo.yaml`에서 `helm.valuesObject`로 받습니다.
   namespace `agent-ci`는 `CreateNamespace=true`로 만들고, label `pod-security.kubernetes.io/enforce: baseline`은 `managedNamespaceMetadata`가 붙입니다.
-- namespace `agent-ci-docker`와 `agent-ci-forge`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
+  릴리즈 값 `release.registry`, `release.secretsRoleArn`도 같은 방법으로 받습니다([릴리즈](#릴리즈)).
+- namespace `agent-ci-docker`, `agent-ci-forge`, `agent-release`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
   Argo CD가 지우지 않습니다.
-- AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`와 ValidatingAdmissionPolicy·
+- AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`·`agent-release`와 ValidatingAdmissionPolicy·
   ValidatingAdmissionPolicyBinding `agent-ci-forge-sandboxes`·`agent-ci-task-results`만 허용합니다. namespace 안에서는 이 chart가 만드는 종류만 허용합니다.
-  chart에 새 종류를 추가하면 AppProject `ci`에도 추가합니다.
-- external-secrets: ClusterSecretStore `secrets-manager`가 `agent-ci`와 `agent-ci-docker`를 허용합니다.
+  chart에 새 종류를 추가하면 AppProject `ci`에도 추가합니다. `agent-release`의 SecretStore 종류도 여기서 허용합니다.
+- external-secrets: ClusterSecretStore `secrets-manager`가 `agent-ci`와 `agent-ci-docker`를 허용합니다. `agent-release`는 허용하지 않습니다.
 
 terraform-env-opsp가 AWS 자원을 만듭니다.
 
-- `demo/7-eks-shared`: Pod Identity `agent-ci-scratch-push`(`agent-ci-docker`의 `ci-forge-publish`, `agent-ci/*` ECR push만), NodePool `ci-sandboxes`와 `ci-docker`
+- `demo/7-eks-shared`: Pod Identity `agent-ci-scratch-push`(`agent-ci-docker`의 `ci-forge-publish`, `agent-ci/*` ECR push만), NodePool `ci-sandboxes`·`ci-docker`·`ci-release`,
+  SecretStore 역할 `agent-release-secrets`, 릴리즈 게시용 Pod Identity `agent-forge-release-push`(다음 변경의 `publish` step이 사용)
+- terraform-env-demo `demo/4-role`: External Secrets 역할 `pod-role--external-secrets`가 `agent-release-secrets`를 assume하도록 허용
 - `demo/8-agent-studio`: ECR 저장소 `agent-ci/agent-forge-sandbox`(IMMUTABLE, push 후 3일 지나면 삭제)
 
 순서: terraform-env-opsp를 apply하고, argocd-env-addons의 AppProject·ApplicationSet·`scratch_registry`가 동기화된 뒤에 이 chart의

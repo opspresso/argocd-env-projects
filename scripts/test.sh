@@ -719,6 +719,12 @@ contract_refuses "a release gate that may create Workflows" "reads Workflows onl
   "$(sed '/name: ci-release-gate$/,/verbs:/s/verbs: \[get, list, watch\]/verbs: [get, list, watch, create]/' <<<"$ci")"
 contract_refuses "a task result policy without the release namespace" "covers every Workflow namespace" \
   "$(sed '/^            - agent-release$/d' <<<"$ci")"
+contract_refuses "releases that run at the same time" "one release at a time" \
+  "$(sed '/^  name: agent-forge-release$/,/^  podGC:/{/^  synchronization:$/,/- name: agent-forge-release$/d;}' <<<"$ci")"
+contract_refuses "a release hint without its full-SHA filter" "hint comes from fields filtered as full SHAs" \
+  "$(grep -v 'path: body.after, type: string' <<<"$ci")"
+contract_refuses "the release build with an identity of its own" "only the gate holds an identity" \
+  "$(change_steps 't["name"] == "build"' 't["serviceAccountName"] = "ci-release-gate"')"
 contract_refuses "a release step that reads another step output" "the only step output a step reads" \
   "$(change_steps 't["name"] == "build"' 't["container"]["env"].append({"name": "X", "value": "{{tasks.gate.outputs.parameters.version}}"})')"
 
