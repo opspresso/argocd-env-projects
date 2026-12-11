@@ -1,0 +1,214 @@
+{{- if include "ci.docker" . }}
+{{- if not .Values.scratchRegistry }}{{ fail "scratchRegistry is required when a repository sets docker" }}{{ end }}
+{{- $ns := .Values.docker.namespace }}
+# The Workflows of repositories with docker: true. Their Docker step runs a privileged dind sidecar, which Pod Security
+# baseline in agent-ci refuses, so they have their own namespace. Argo CD keeps it when the chart drops it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+# Settings that the static WorkflowTemplates read as workflow parameters (configMapKeyRef).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-settings
+  namespace: {{ $ns }}
+  labels:
+    workflows.argoproj.io/configmap-type: Parameter
+data:
+  scratch-registry: {{ .Values.scratchRegistry | quote }}
+  kubernetes-on-pull-request: {{ .Values.kubernetesCheck.onPullRequest | toString | quote }}
+---
+# ci-sensor (in the release namespace) creates the Workflows here, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-sensor
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-sensor
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-sensor
+subjects:
+  - kind: ServiceAccount
+    name: ci-sensor
+    namespace: {{ .Release.Namespace }}
+---
+# ci-verify runs repository code, as in the release namespace: no AWS identity and no token in the step containers.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-verify
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+# The executor (wait container) token. Argo 4.1.6 mounts the executor's token only from this Secret
+# (<account>.service-account-token, workflow/controller/workflowpod.go setupServiceAccount); it has no projected,
+# expiring form. The token does not expire, so its only grant is Role ci-executor below: create and patch
+# workflowtaskresults in this namespace. Step containers do not mount it, and no Role here can read Secrets. The
+# runtime step can still read it through its privileged Docker daemon, which reaches the node (charts/ci README).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-verify.service-account-token
+  namespace: {{ $ns }}
+  annotations:
+    kubernetes.io/service-account.name: ci-verify
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-executor
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflowtaskresults]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-executor
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-executor
+subjects:
+  - kind: ServiceAccount
+    name: ci-verify
+    namespace: {{ $ns }}
+---
+# ci-forge-publish pushes images to the scratch registry: terraform-env-opsp binds it to the Pod Identity role
+# pod-role--agent-ci-scratch-push (agent-ci/* repositories only). Only the publish step uses it, and that step runs
+# pinned images and no repository code.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-forge-publish
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+# ci-forge-kube runs the Kubernetes check, which is repository code. Its token reaches only kubernetesCheck.namespace
+# (Role ci-forge-check there) and holds nothing here.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-forge-kube
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+---
+# Two runs at a time: checks 2 CPU / 4Gi, runtime 2.5 CPU / 9Gi (dind included), kubernetes 1 CPU / 2Gi, plus the
+# executors. The publish handoff volume is one gp3-ephemeral claim per run.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ci
+  namespace: {{ $ns }}
+spec:
+  hard:
+    pods: "20"
+    requests.cpu: "12"
+    requests.memory: 32Gi
+    limits.memory: 80Gi
+    persistentvolumeclaims: "4"
+    requests.storage: 40Gi
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ci
+  namespace: {{ $ns }}
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 10m, memory: 64Mi}
+      default: {memory: 256Mi}
+      max: {memory: 16Gi}
+---
+# No Pod here takes connections: dind serves its socket on a shared volume.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-ingress
+  namespace: {{ $ns }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# Every Pod here: DNS, the Kubernetes API server (the Argo executor, and the Kubernetes check) and public addresses on
+# SSH, HTTP and HTTPS (github.com, npm, container registries, Debian mirrors). No cluster service, VPC address or
+# metadata endpoint. The Docker daemon's containers share the Pod network and these rules.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-egress
+  namespace: {{ $ns }}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        {{- range .Values.dns.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        {{- if not .Values.apiServer.cidrs }}{{ fail "apiServer.cidrs is required" }}{{ end }}
+        {{- range .Values.apiServer.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - {protocol: TCP, port: 22}
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 443}
+---
+# The publish step reads its AWS credentials from the EKS Pod Identity agent on the node.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-publish
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchLabels:
+      ci.opspresso.com/step: publish
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+      ports:
+        - {protocol: TCP, port: 80}
+{{- end }}

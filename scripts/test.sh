@@ -484,23 +484,108 @@ fails "a duplicate name is refused" "uniquely named" check <<<"$(printf '%s\n---
 fails "a manifest that is not YAML is refused" "" check <<<"kind: [unclosed"
 
 # charts/ci: the GitHub webhook, Sensors and verify WorkflowTemplates of agent* repository CI.
-ci=$(helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}')
+ci_set=(--namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}'
+  --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci)
+ci=$(helm template ci charts/ci "${ci_set[@]}")
 fails "the CI webhook host is required" "hooks.host is required" \
-  helm template ci charts/ci --namespace agent-ci --set 'apiServer.cidrs={172.20.0.1/32}'
+  helm template ci charts/ci "${ci_set[@]}" --set hooks.host=
 fails "the CI API server address is required" "apiServer.cidrs is required" \
-  helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev
+  helm template ci charts/ci "${ci_set[@]}" --set 'apiServer.cidrs=null'
+fails "a Docker repository needs the scratch registry" "scratchRegistry is required" \
+  helm template ci charts/ci "${ci_set[@]}" --set scratchRegistry=
 fails "a repository without a verify WorkflowTemplate is refused" "files/other-verify.yaml is missing" \
-  helm template ci charts/ci --namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}' \
+  helm template ci charts/ci "${ci_set[@]}" \
   --set 'repositories[0].owner=opspresso' --set 'repositories[0].name=other' --set 'repositories[0].checkoutKeyKey=/k8s/x'
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
 expect "the webhook secret comes from Secrets Manager" 'key: "/k8s/common/agent-ci-github-webhook-secret"' "$ci"
 expect "the checkout key of agent-plugins comes from Secrets Manager" 'key: "/k8s/common/agent-ci-checkout/agent-plugins"' "$ci"
+expect "the checkout keys of agent-forge and agent-models come from Secrets Manager" \
+  'key: "/k8s/common/agent-ci-checkout/agent-models"' "$ci"
 expect "verify Pods reach the API server on 443" 'cidr: 172.20.0.1/32' "$ci"
 # Every line that is not "ok" fails, a Python traceback included.
 while IFS= read -r line; do
   case "$line" in "ok   "*) pass "${line#ok   }" ;; *) fail "${line#FAIL }" ;; esac
 done < <(python3 scripts/ci_contract.py <<<"$ci" 2>&1 || true)
+# Each change below breaks one rule of the trust boundary; the contract must refuse it.
+contract_refuses() { fails "the contract refuses $1" "FAIL .*$2" python3 scripts/ci_contract.py <<<"$3"; }
+contract_refuses "a branch name without its filter" "cannot match a brace" "$(grep -v 'path: body.pull_request.head.ref' <<<"$ci")"
+contract_refuses "a branch name filter that admits braces" "cannot match a brace" \
+  "$(sed 's|"^\[A-Za-z0-9._/-\]{1,255}\$"|"^.+$"|' <<<"$ci")"
+contract_refuses "a pull request number without its filter" "cannot match a brace" "$(grep -v 'path: body.number' <<<"$ci")"
+contract_refuses "Sandbox Pods with other volume types" "emptyDir volumes only" \
+  "$(sed 's/object.spec.volumes.all(v, has(v.emptyDir))/true/' <<<"$ci")"
+contract_refuses "ServiceAccount tokens longer than an hour" "one hour at most" \
+  "$(sed 's/expirationSeconds <= 3600/expirationSeconds <= 86400/' <<<"$ci")"
+contract_refuses "ResourceQuotas of any name from the check" "sandbox-count only" \
+  "$(sed "s/|| object.metadata.name == 'sandbox-count'/|| true/" <<<"$ci")"
+contract_refuses "token Pods kept after they fail" "Pod deleted when it ends" \
+  "$(sed 's/strategy: OnPodCompletion/strategy: OnPodSuccess/' <<<"$ci")"
+contract_refuses "the Docker step on a shared NodePool" "on NodePool ci-docker" \
+  "$(sed 's|karpenter.sh/nodepool: ci-docker|karpenter.sh/nodepool: gha-runners|' <<<"$ci")"
+contract_refuses "a task result policy without the Docker namespace" "covers every Workflow namespace" \
+  "$(sed '/^            - agent-ci-docker$/d' <<<"$ci")"
+contract_refuses "a task result policy that admits braces" "refuses double braces" \
+  "$(sed "s/!s.contains('{{') \&\& !s.contains('}}')/true/" <<<"$ci")"
+contract_refuses "a task result policy that misses patches" "every create and update of a task result" \
+  "$(sed '/resources: \[workflowtaskresults\]/{n;s/\[CREATE, UPDATE\]/[CREATE]/;}' <<<"$ci")"
+
+# The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
+# inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
+# directory.
+publish_dir=$(mktemp -d)
+mkdir -p "$publish_dir/bin"
+cat > "$publish_dir/bin/crane" <<'STUB'
+#!/bin/sh
+case "$1" in
+  auth) cat > /dev/null ;;
+  registry) exec sleep 30 ;;
+  catalog | push) ;;
+  manifest) case "$2" in *@sha256:*) printf '%s' "$MANIFEST" ;; *) exit 1 ;; esac ;;
+  copy) echo "$2 $3" >> "$PUBLISH/copied" ;;
+  digest)
+    case "$2" in
+      127.0.0.1:*) echo sha256:staged ;;
+      *) if [ -f "$PUBLISH/copied" ]; then echo sha256:staged; else echo MANIFEST_UNKNOWN >&2; exit 1; fi ;;
+    esac ;;
+esac
+STUB
+printf '#!/bin/sh\necho 1024\n' > "$publish_dir/bin/stat"
+chmod +x "$publish_dir/bin/crane" "$publish_dir/bin/stat"
+publish_script=$(yq '.spec.templates[] | select(.name == "publish") | .container.args[0]' charts/ci/files/agent-forge-verify.yaml)
+publish() {
+  local run="$publish_dir/run"; rm -rf "$run"; mkdir -p "$run/handoff" "$run/auth" "$run/out" "$run/tmp" "$run/stage"
+  printf x > "$run/handoff/command.tar"; printf x > "$run/auth/password"
+  # A placeholder first: $run itself may be under /tmp.
+  sed -e 's|/handoff/|@run@/handoff/|g; s|/auth/|@run@/auth/|g; s|/out/|@run@/out/|g; s|/tmp/|@run@/tmp/|g; s| /stage| @run@/stage|g' \
+    -e "s|@run@|$run|g" <<<"${2:-$publish_script}" > "$run/script.sh"
+  (cd "$run" && PATH="$publish_dir/bin:$PATH" PUBLISH=$run MANIFEST=$1 REGISTRY=registry.example/agent-ci TAG=run-1 \
+    sh -eu script.sh > log 2>&1) && [ -f "$run/copied" ] && cat "$run/out/image"
+}
+manifest() {
+  printf '{"schemaVersion":2,"mediaType":"%s","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":1,"digest":"sha256:c"},"layers":[%s]}' \
+    "${2:-application/vnd.docker.distribution.manifest.v2+json}" "$1"
+}
+layer='{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":1,"digest":"sha256:a"}'
+if [ "$(publish "$(manifest "$layer")")" = "registry.example/agent-ci/agent-forge-sandbox@sha256:staged" ] \
+  && [ "$(cat "$publish_dir/run/copied")" = "127.0.0.1:5000/image@sha256:staged registry.example/agent-ci/agent-forge-sandbox:run-1" ]; then
+  pass "publish copies the checked digest to the scratch registry"; else fail "publish copies the checked digest to the scratch registry"; fi
+publish_refuses() {
+  if publish "$2" > /dev/null || [ -f "$publish_dir/run/copied" ] || ! grep -q "not in the image itself" "$publish_dir/run/log"; then
+    fail "publish refuses $1 before the scratch registry"; else pass "publish refuses $1 before the scratch registry"; fi
+}
+publish_refuses "a layer with urls" "$(manifest \
+  '{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":1,"digest":"sha256:a","urls":["http://example.invalid/l"]}')"
+publish_refuses "a foreign layer" \
+  "$(manifest '{"mediaType":"application/vnd.docker.image.rootfs.foreign.diff.tar.gzip","size":1,"digest":"sha256:a"}')"
+publish_refuses "a non-distributable OCI layer" \
+  "$(manifest '{"mediaType":"application/vnd.oci.image.layer.nondistributable.v1.tar+gzip","size":1,"digest":"sha256:a"}')"
+publish_refuses "an image without layers" "$(manifest '')"
+publish_refuses "an OCI image manifest" "$(manifest "$layer" application/vnd.oci.image.manifest.v1+json)"
+publish_refuses "a manifest without media types" '{"schemaVersion":2}'
+publish_refuses "a manifest without its own media type" \
+  "$(manifest "$layer,$layer" | sed 's|"mediaType":"application/vnd.docker.distribution.manifest.v2+json",||')"
+rm -rf "$publish_dir"
 
 if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.

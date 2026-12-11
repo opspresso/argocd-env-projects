@@ -85,13 +85,33 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   `target.installScript` (`docs/APP_DELIVERY.md#설치-스크립트`) runs on each instance before the app, as the prebuild hook `00-install.sh` of the EB
   bundle. A non-zero exit fails the Deployment.
 - `charts/ci` runs agent* repository CI in namespace `agent-ci` (`charts/ci/README.md`). argocd-env-addons registers it:
-  AppProject `ci` (`charts/argo-cd`) and ApplicationSet `agent-ci` (`addons/eks/agent-ci.yaml`), which sets `hooks.host` and
-  `apiServer.cidrs`. AppProject `ci` allows only the kinds this chart renders; adding a kind needs a change there too.
-  The webhook payload is a hint. A Sensor passes only `repo`, `sha`, `ref`, `event`, `pr` and `base` (both commits filtered as full SHAs), its
-  string filters are anchored patterns and require the `X-Hub-Signature-256` header, and its Workflow sets only `workflowTemplateRef` and `arguments` (the
-  controller's `templateReferencing: Strict`). The verify steps read the parameters as env, never inside a script. They run as
-  `ci-verify`, which has no AWS identity and no token in the step containers; only the `checkout` init containers mount
-  the read-only deploy key, and they fetch the repository fixed in the template. `scripts/ci_contract.py` checks these rules.
+  AppProject `ci` (`charts/argo-cd`) and ApplicationSet `agent-ci` (`addons/eks/agent-ci.yaml`), which sets `hooks.host`,
+  `apiServer.cidrs` and `scratchRegistry`. AppProject `ci` allows only the kinds and the cluster-scoped names this chart
+  renders; adding one needs a change there too.
+  The webhook payload is a hint. A Sensor passes only `repo`, `sha`, `ref`, `event`, `pr` and `base`. Every payload field that becomes an argument
+  has a filter in its own dependency: both commits are full SHAs, and no string filter can match `{` or `}`, because the controller evaluates
+  double-brace text in global parameters. Its string filters are anchored, require the `X-Hub-Signature-256` header and accept a pull request only
+  from a branch of the repository itself. Its Workflow sets only `workflowTemplateRef` and `arguments` (the controller's `templateReferencing: Strict`),
+  in the namespace of that WorkflowTemplate. The verify steps read the parameters as env, never inside a script. Steps run as `ci-verify`, which has
+  no AWS identity and no token in the step containers. Only init containers named `checkout*` mount a read-only deploy key, and they fetch the
+  repository fixed in the template.
+- A repository with `docker: true` runs in `docker.namespace` (`agent-ci-docker`, Pod Security privileged). Only its `dind` sidecar is privileged.
+  Repository code in that step can gain root on its node, so the step runs only on NodePool `ci-docker` with taint `opspresso.com/ci-docker`, which
+  no other step tolerates. Two template-level identities exist there, and no step container that runs repository code gets an AWS identity.
+  Node root from that step still reaches the shared Auto Mode node role (ECR pull in the whole account, and the `AmazonEKSAutoNodePolicy`
+  access entry), and the node's network, where Pod NetworkPolicies do not apply.
+  `ci-forge-publish` (Pod Identity push to the scratch registry) runs pinned images without a checkout. It pushes the archive to a registry inside
+  its Pod first, and copies the image to the scratch registry only if the manifest that crane made has no `urls` and only `docker save` media
+  types. `ci-forge-kube` (Role `ci-forge-check` in `kubernetesCheck.namespace`) holds the mutex of that namespace. A WorkflowTemplate with a
+  token step deletes every Pod when it ends (`podGC: OnPodCompletion`). The executor token stays a Secret (Argo 4.1.6 has no projected form)
+  whose only grant is `workflowtaskresults` create and patch. Admission policy `agent-ci-task-results` refuses a task result with `{{` or `}}` in
+  any Workflow namespace: Argo substitutes a task output in the next step's inputs again.
+  Admission policy `agent-ci-forge-sandboxes` covers `kubernetesCheck.namespace`: Pods (user namespace, the check NodePool, account `sandbox`
+  without a token, emptyDir volumes only, images from `scratchRegistry` by digest), ServiceAccount tokens (one hour at most) and the
+  ResourceQuotas that `ci-forge-kube` creates (`sandbox-count` only). CI cannot write its ResourceQuota `ci-ceiling`.
+  Pull requests run the Kubernetes check only when `kubernetesCheck.onPullRequest` is true. `scripts/ci_contract.py` checks these rules, and
+  `scripts/test.sh` changes the render to prove that the contract refuses a break of each. `scripts/test.sh` also runs the rendered publish step
+  with a crane stub to prove that it refuses a layer outside the image before the copy.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

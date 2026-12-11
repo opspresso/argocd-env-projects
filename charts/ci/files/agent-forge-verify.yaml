@@ -1,0 +1,542 @@
+# Verify one commit of opspresso/agent-forge with the checks of its .github/workflows/verify.yml (README "Validation").
+# The Sensor agent-forge submits it for a pull request head and for a push to main. Steps and what they hold:
+# - checks: type check, lint, unit tests, build. Repository code; no credential.
+# - runtime: the Docker checks (PostgreSQL, Docker Sandboxes, the packaged app) against a Docker daemon of its own Pod
+#   (privileged dind sidecar). Repository code, every Dockerfile RUN included; through the daemon it can gain root on
+#   its node, so it runs on NodePool ci-docker, which runs no other step (charts/ci README, node isolation). No AWS
+#   identity, no Kubernetes token in its containers. Only its checkout init containers mount the read-only deploy
+#   keys. It saves the command Sandbox image to the handoff volume.
+# - publish: pushes that image to the scratch registry. The only step with AWS (ServiceAccount ci-forge-publish, Pod
+#   Identity); it runs pinned images and no repository code, and refuses an image with a layer outside the image.
+# - kubernetes: the Kubernetes check of the Sandbox provider on eks-demo, in agent-ci-forge, with the token of
+#   ci-forge-kube (Role ci-forge-check there). Admission policy agent-ci-forge-sandboxes confines the Pods it starts.
+#   One run at a time (mutex). Pull requests run it only when ci-settings kubernetes-on-pull-request is "true".
+# The runtime step follows the runtime job of .github/workflows/verify.yml; change both together while that file exists.
+# Parameters reach the steps as env only, never as part of a script.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: agent-forge-verify
+  namespace: agent-ci-docker
+spec:
+  entrypoint: verify
+  onExit: exit
+  serviceAccountName: ci-verify
+  # Only the Argo executor (wait container) gets the ServiceAccount token; the step code does not.
+  automountServiceAccountToken: false
+  executor:
+    serviceAccountName: ci-verify
+  activeDeadlineSeconds: 3600
+  # Overrides the controller's workflowDefaults (1 hour, 1 day): a verify Workflow is the merge evidence of its commit.
+  ttlStrategy:
+    secondsAfterSuccess: 604800
+    secondsAfterFailure: 1209600
+  # Every Pod is deleted when it ends, failed ones too (the controller's default keeps a failed Pod until its Workflow
+  # goes). The ServiceAccount token of a Pod (ci-forge-kube in the kubernetes step) is bound to the Pod and stops
+  # working with it. Step output stays in Loki.
+  podGC:
+    strategy: OnPodCompletion
+  # The merge gate selects Workflows by these labels (charts/ci README). In agent-ci-docker only ci-sensor creates
+  # Workflows, and it sets only workflowTemplateRef and arguments.
+  workflowMetadata:
+    labels:
+      ci.opspresso.com/repo: agent-forge
+      ci.opspresso.com/pipeline: verify
+    labelsFrom:
+      ci.opspresso.com/sha:
+        expression: workflow.parameters.sha
+  podMetadata:
+    labels:
+      ci.opspresso.com/role: verify
+  securityContext:
+    runAsUser: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    fsGroup: 65534
+    seccompProfile: {type: RuntimeDefault}
+  arguments:
+    parameters:
+      # owner/name from the webhook payload. The checkout refuses any other repository.
+      - name: repo
+      # The commit to verify: the pull request head, or the new head of main.
+      - name: sha
+      - name: ref
+        value: ""
+      # pull_request or push.
+      - name: event
+        value: ""
+      - name: pr
+        value: ""
+      # Passed by the Sensor for every repository; agent-forge has no step that compares with a base.
+      - name: base
+        value: ""
+      # charts/ci values, through ConfigMap ci-settings.
+      - name: scratch-registry
+        valueFrom:
+          configMapKeyRef: {name: ci-settings, key: scratch-registry}
+      - name: kubernetes-on-pull-request
+        valueFrom:
+          configMapKeyRef: {name: ci-settings, key: kubernetes-on-pull-request}
+  # runtime writes the command Sandbox image here and publish reads it. One claim per run. It is deleted when the
+  # Workflow ends, failed runs included. Argo's own default (OnWorkflowSuccess) would keep it for the 14 days of a
+  # failed Workflow, and four such claims fill the agent-ci-docker quota; the template does not rely on the controller's
+  # workflowDefaults.
+  volumeClaimGC:
+    strategy: OnWorkflowCompletion
+  volumeClaimTemplates:
+    - metadata:
+        name: handoff
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3-ephemeral
+        resources:
+          requests:
+            storage: 10Gi
+  volumes:
+    - name: checkout-key
+      secret:
+        secretName: ci-checkout-agent-forge
+        defaultMode: 0440
+    - name: checkout-key-agent-models
+      secret:
+        secretName: ci-checkout-agent-models
+        defaultMode: 0440
+    - name: known-hosts
+      configMap:
+        name: ci-known-hosts
+  templates:
+    - name: verify
+      dag:
+        tasks:
+          - name: checks
+            template: checks
+          - name: runtime
+            template: runtime
+          - name: publish
+            template: publish
+            depends: runtime
+            when: &kubernetes "'{{workflow.parameters.event}}' == 'push' || '{{workflow.parameters.kubernetes-on-pull-request}}' == 'true'"
+          - name: kubernetes
+            template: kubernetes
+            depends: publish
+            when: *kubernetes
+            arguments:
+              parameters:
+                - {name: image, value: "{{tasks.publish.outputs.parameters.image}}"}
+
+    # Type check, lint, unit tests and build (the checks job of verify.yml).
+    - name: checks
+      activeDeadlineSeconds: 1200
+      # A step whose Pod a Spot reclaim stops (the Pod is deleted, or its container ends on SIGTERM, exit code 143) runs
+      # again on another node. A failed check (any other exit code) is not retried.
+      retryStrategy: &reclaimed
+        limit: 2
+        retryPolicy: Always
+        expression: lastRetry.status == "Error" || lastRetry.exitCode == "143"
+        backoff: {duration: 10s}
+      nodeSelector: &arm64
+        kubernetes.io/arch: arm64
+      initContainers:
+        - &checkout
+          name: checkout
+          image: alpine/git:v2.54.0
+          command: [sh, -euc]
+          args:
+            - |
+              # The payload is a hint. The repository is fixed here, and the commit must be a full SHA that it serves.
+              if [ "$REPO" != "$REPOSITORY" ]; then echo "repo '$REPO' is not $REPOSITORY"; exit 1; fi
+              case "$SHA" in *[!0-9a-f]*) echo "sha is not a commit SHA"; exit 1 ;; esac
+              if [ "${#SHA}" -ne 40 ]; then echo "sha is not a full commit SHA"; exit 1; fi
+              # ssh refuses a group-readable key (the Secret volume is group-readable for fsGroup) and a key without
+              # its final newline, which a Secrets Manager value often loses.
+              (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
+              if [ -n "$(tail -c 1 "$HOME/key")" ]; then echo >> "$HOME/key"; fi
+              export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
+              git init -q /work/src
+              git -C /work/src remote add origin "git@github.com:${REPOSITORY}.git"
+              git -C /work/src fetch -q --depth 1 origin "$SHA"
+              git -C /work/src checkout -q --detach "$SHA"
+              rm -f "$HOME/key"
+              echo "Checked out $REPOSITORY at $(git -C /work/src rev-parse HEAD) (${EVENT} ${REF})"
+          env:
+            - {name: REPOSITORY, value: opspresso/agent-forge}
+            - {name: REPO, value: "{{workflow.parameters.repo}}"}
+            - {name: SHA, value: "{{workflow.parameters.sha}}"}
+            - {name: REF, value: "{{workflow.parameters.ref}}"}
+            - {name: EVENT, value: "{{workflow.parameters.event}}"}
+            # alpine/git has a passwd entry for nobody (65534), which ssh needs.
+            - {name: HOME, value: /tmp}
+          securityContext: &unprivileged
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources: &small
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: checkout-key, mountPath: /var/run/ci/checkout-key, readOnly: true}
+            - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
+      volumes:
+        - name: work
+          emptyDir: {}
+      container:
+        image: &node node:26.14.0-bookworm
+        command: [bash, -euo, pipefail, -c]
+        args:
+          - |
+            cd /work/src
+            # &pnpm: the pnpm of package.json packageManager. Node 26 ships no corepack.
+            pm=$(node -p 'require("./package.json").packageManager.split("+")[0]')
+            case "$pm" in pnpm@[0-9]*) ;; *) echo "packageManager is not a pnpm version: $pm"; exit 1 ;; esac
+            npm install --global --prefix "$HOME/pnpm" --no-fund --no-audit --allow-scripts=pnpm "$pm" > /dev/null
+            export PATH="$HOME/pnpm/bin:$PATH"
+            pnpm install --frozen-lockfile
+            echo "==> typecheck"; pnpm typecheck
+            echo "==> lint"; pnpm lint
+            echo "==> test"; pnpm test --maxWorkers=2
+            echo "==> build"; pnpm build
+        env:
+          - {name: HOME, value: /work/home}
+          - {name: CI, value: "true"}
+        securityContext: *unprivileged
+        resources:
+          requests: {cpu: "2", memory: 4Gi}
+          limits: {memory: 8Gi}
+        volumeMounts:
+          - {name: work, mountPath: /work}
+
+    # The Docker checks (the runtime job of verify.yml, without its kind cluster).
+    - name: runtime
+      activeDeadlineSeconds: 2700
+      retryStrategy: *reclaimed
+      metadata:
+        annotations:
+          # A running check must not be stopped by node consolidation.
+          karpenter.sh/do-not-disrupt: "true"
+      # The NodePool of this step only (terraform-env-opsp 7-eks-shared ci-docker): a large disk, and a taint that no
+      # other step or workload tolerates. Only DaemonSets that tolerate every taint run there too (charts/ci README).
+      nodeSelector:
+        karpenter.sh/nodepool: ci-docker
+      tolerations:
+        - {key: opspresso.com/ci-docker, operator: Equal, value: "true", effect: NoSchedule}
+      initContainers:
+        - *checkout
+        # The central Models contract fixture at the commit that agent-forge pins in scripts/fixtures/agent-models.ref.
+        - name: checkout-agent-models
+          image: alpine/git:v2.54.0
+          command: [sh, -euc]
+          args:
+            - |
+              pin=/work/src/scripts/fixtures/agent-models.ref
+              if [ ! -f "$pin" ] || [ -L "$pin" ]; then echo "$pin is missing or not a file"; exit 1; fi
+              SHA=$(tr -d '[:space:]' < "$pin")
+              case "$SHA" in *[!0-9a-f]*) echo "$pin does not hold a commit SHA"; exit 1 ;; esac
+              if [ "${#SHA}" -ne 40 ]; then echo "$pin does not hold a full commit SHA"; exit 1; fi
+              (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
+              if [ -n "$(tail -c 1 "$HOME/key")" ]; then echo >> "$HOME/key"; fi
+              export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
+              git init -q /work/agent-models
+              git -C /work/agent-models remote add origin git@github.com:opspresso/agent-models.git
+              git -C /work/agent-models fetch -q --depth 1 origin "$SHA"
+              git -C /work/agent-models checkout -q --detach "$SHA"
+              rm -f "$HOME/key"
+              echo "Checked out opspresso/agent-models at $SHA"
+          env:
+            - {name: HOME, value: /tmp}
+          securityContext: *unprivileged
+          resources: *small
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: checkout-key-agent-models, mountPath: /var/run/ci/checkout-key, readOnly: true}
+            - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
+        # The Docker CLI and its buildx plugin for the step container.
+        - name: tools
+          image: &docker-cli docker:29.9.2-cli
+          command: [sh, -euc]
+          args:
+            - cp /usr/local/bin/docker /usr/local/libexec/docker/cli-plugins/docker-buildx /opt/ci/
+          securityContext: *unprivileged
+          resources: *small
+          volumeMounts:
+            - {name: tools, mountPath: /opt/ci}
+      # The Docker daemon of this Pod only: its images, containers and data end with the Pod. It mounts the work volume
+      # at the same path so that bind mounts of the checks resolve.
+      sidecars:
+        - name: dind
+          image: docker:29.9.2-dind
+          command: [dockerd-entrypoint.sh]
+          args: [dockerd, --host=unix:///var/run/dind/docker.sock, --group=65534]
+          env:
+            - {name: DOCKER_TLS_CERTDIR, value: ""}
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+          # Per-job peak 2.4Gi and 1.4 cores on the ARC runner dind sidecar (argocd-env-addons charts/arc-runners).
+          resources:
+            requests: {cpu: 500m, memory: 3Gi}
+            limits: {memory: 14Gi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: dind-sock, mountPath: /var/run/dind}
+            - {name: docker-data, mountPath: /var/lib/docker}
+      volumes:
+        - name: work
+          emptyDir: {}
+        - name: tools
+          emptyDir: {}
+        - name: dind-sock
+          emptyDir: {}
+        - name: docker-data
+          emptyDir: {}
+      container:
+        image: *node
+        command: [bash, -euo, pipefail, -c]
+        args:
+          - |
+            cd /work/src
+            mkdir -p "$HOME/.docker/cli-plugins" "$TMPDIR"
+            cp /opt/ci/docker-buildx "$HOME/.docker/cli-plugins/"
+            export PATH="/opt/ci:$PATH"
+            pm=$(node -p 'require("./package.json").packageManager.split("+")[0]')
+            case "$pm" in pnpm@[0-9]*) ;; *) echo "packageManager is not a pnpm version: $pm"; exit 1 ;; esac
+            npm install --global --prefix "$HOME/pnpm" --no-fund --no-audit --allow-scripts=pnpm "$pm" > /dev/null
+            export PATH="$HOME/pnpm/bin:$PATH"
+            for attempt in $(seq 60); do
+              if docker info > /dev/null 2>&1; then break; fi
+              if [ "$attempt" -eq 60 ]; then echo "the Docker daemon did not start"; exit 1; fi
+              sleep 2
+            done
+            pnpm install --frozen-lockfile
+            echo "==> build"; pnpm build
+            echo "==> Models service"; (cd "$FORGE_TEST_MODELS_DIRECTORY" && pnpm install --frozen-lockfile && pnpm build)
+            echo "==> command Sandbox image"; docker build --target command -t "$FORGE_TEST_SANDBOX_IMAGE" sandbox
+            for check in identity polling checkpoint integration git gitlab; do
+              echo "==> test:$check"; pnpm "test:$check"
+            done
+            echo "==> full Sandbox image"; docker build --target full -t "$FORGE_TEST_NATIVE_IMAGE" sandbox
+            echo "==> test:models"; FORGE_TEST_SANDBOX_IMAGE="$FORGE_TEST_NATIVE_IMAGE" pnpm test:models
+            echo "==> test:sandbox"; FORGE_TEST_SANDBOX_IMAGE="$FORGE_TEST_NATIVE_IMAGE" FORGE_TEST_AGENTS=true pnpm test:sandbox
+            echo "==> application image"; docker build -t "$FORGE_TEST_IMAGE" .
+            echo "==> test:package"; pnpm test:package
+            docker save "$FORGE_TEST_SANDBOX_IMAGE" -o /handoff/command.tar
+            echo "Saved $FORGE_TEST_SANDBOX_IMAGE for the Kubernetes check"
+        env:
+          - {name: HOME, value: /work/home}
+          # On the work volume, which the Docker daemon mounts too.
+          - {name: TMPDIR, value: /work/tmp}
+          - {name: CI, value: "true"}
+          - {name: DOCKER_HOST, value: unix:///var/run/dind/docker.sock}
+          - {name: FORGE_TEST_SANDBOX_IMAGE, value: agent-forge-sandbox:ci-command}
+          - {name: FORGE_TEST_NATIVE_IMAGE, value: agent-forge-sandbox:ci-native}
+          - {name: FORGE_TEST_IMAGE, value: agent-forge:ci-package}
+          - {name: FORGE_TEST_MODELS_DIRECTORY, value: /work/agent-models}
+        securityContext: *unprivileged
+        # The ARC runner container's requests and limit (argocd-env-addons charts/arc-runners).
+        resources:
+          requests: {cpu: "2", memory: 6Gi}
+          limits: {memory: 12Gi}
+        volumeMounts:
+          - {name: work, mountPath: /work}
+          - {name: tools, mountPath: /opt/ci, readOnly: true}
+          - {name: dind-sock, mountPath: /var/run/dind}
+          - {name: handoff, mountPath: /handoff}
+
+    # Push the command Sandbox image to the scratch registry for the Kubernetes check. Pinned images, no repository code.
+    - name: publish
+      activeDeadlineSeconds: 900
+      retryStrategy: *reclaimed
+      serviceAccountName: ci-forge-publish
+      metadata:
+        labels:
+          # NetworkPolicy ci-publish: the EKS Pod Identity agent.
+          ci.opspresso.com/step: publish
+      initContainers:
+        # An ECR token from the Pod Identity role; crane has no AWS credential chain.
+        - name: registry-login
+          image: amazon/aws-cli:2.43.7
+          command: [sh, -euc]
+          args:
+            - |
+              case "$REGISTRY" in *.dkr.ecr.*.amazonaws.com/*) ;; *) echo "scratch-registry is not an ECR repository prefix"; exit 1 ;; esac
+              host=${REGISTRY%%/*}
+              region=${host#*.dkr.ecr.}
+              region=${region%.amazonaws.com}
+              (umask 077; aws ecr get-login-password --region "$region" > /auth/password)
+          env:
+            - {name: REGISTRY, value: "{{workflow.parameters.scratch-registry}}"}
+            - {name: HOME, value: /auth}
+          securityContext: *unprivileged
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: auth, mountPath: /auth}
+      volumes:
+        - name: auth
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: out
+          emptyDir: {sizeLimit: 1Mi}
+        # The blobs of the registry inside the Pod: at most the archive size.
+        - name: stage
+          emptyDir: {sizeLimit: 5Gi}
+      container:
+        image: gcr.io/go-containerregistry/crane/debug:v0.22.1
+        command: [/busybox/sh, -euc]
+        args:
+          - |
+            archive=/handoff/command.tar
+            test -f "$archive" && test ! -L "$archive"
+            size=$(stat -c %s "$archive")
+            [ "$size" -gt 0 ] && [ "$size" -le 4294967296 ] || { echo "image archive size $size is outside 1 B to 4 GiB"; exit 1; }
+            export DOCKER_CONFIG=/auth/docker
+            crane auth login "${REGISTRY%%/*}" --username AWS --password-stdin < /auth/password
+            rm -f /auth/password
+            image="$REGISTRY/agent-forge-sandbox:$TAG"
+            # The image must carry every layer itself: a layer with urls makes the node that runs the image fetch it
+            # from that address. The runtime step runs repository code and writes this archive. crane reads its
+            # manifest.json with Go (keys match in any case, links are followed), so a text check of the archive can
+            # disagree with crane. The check reads the manifest that crane makes, in a registry inside this Pod, and
+            # the image goes to the scratch registry only after it passes. That registry holds each upload in memory
+            # until it completes, and crane uploads several layers at once: an image too large for the memory limit
+            # fails here (1.5 GiB was enough for a 700 MB archive with a 300 MB layer). Its output goes to a file: a
+            # background process that holds the step's output would keep the step from ending.
+            crane registry serve --address 127.0.0.1:5000 --disk /stage > /tmp/stage.log 2>&1 &
+            stage_pid=$!
+            trap 'kill "$stage_pid" 2> /dev/null || true' EXIT
+            staged=127.0.0.1:5000/image:check
+            tries=0
+            until crane catalog 127.0.0.1:5000 > /dev/null 2>&1; do
+              tries=$((tries + 1))
+              [ "$tries" -lt 30 ] || { cat /tmp/stage.log >&2; exit 1; }
+              sleep 1
+            done
+            crane push "$archive" "$staged"
+            digest=$(crane digest "$staged")
+            # The check and the copy name the image by digest, so both read the same manifest.
+            checked="127.0.0.1:5000/image@$digest"
+            crane manifest "$checked" > /tmp/manifest.json
+            # crane wrote this manifest, so its keys are exact and in a fixed order: a docker v2 manifest, then a config
+            # and at least one layer, all with the media types of a docker save archive, and no urls.
+            grep -o '"mediaType":"[^"]*"' /tmp/manifest.json > /tmp/media-types || [ $? -eq 1 ]
+            if ! grep -q '^{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json",' /tmp/manifest.json \
+              || [ "$(wc -l < /tmp/media-types)" -lt 3 ] || grep -q '"urls"' /tmp/manifest.json || grep -vqxF \
+              -e '"mediaType":"application/vnd.docker.distribution.manifest.v2+json"' \
+              -e '"mediaType":"application/vnd.docker.container.image.v1+json"' \
+              -e '"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip"' /tmp/media-types; then
+              echo "the image has a layer that is not in the image itself"; cat /tmp/manifest.json; exit 1
+            fi
+            # The tag is immutable; a retried step finds its own image.
+            if existing=$(crane digest "$image" 2> /tmp/registry-error); then
+              [ "$existing" = "$digest" ] || { echo "$image holds another image"; exit 1; }
+            else
+              grep -Eq 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found' /tmp/registry-error || { cat /tmp/registry-error >&2; exit 1; }
+              crane copy "$checked" "$image"
+            fi
+            actual=$(crane digest "$image")
+            [ "$actual" = "$digest" ] || { echo "pushed digest $actual differs from the checked image $digest"; exit 1; }
+            printf '%s/agent-forge-sandbox@%s' "$REGISTRY" "$actual" > /out/image
+            echo "Pushed $image ($actual)"
+        env:
+          - {name: REGISTRY, value: "{{workflow.parameters.scratch-registry}}"}
+          # The Workflow name: unique per run.
+          - {name: TAG, value: "{{workflow.name}}"}
+        securityContext: *unprivileged
+        resources:
+          requests: {cpu: 100m, memory: 512Mi, ephemeral-storage: 5Gi}
+          limits: {memory: 2Gi}
+        volumeMounts:
+          - {name: handoff, mountPath: /handoff, readOnly: true}
+          - {name: auth, mountPath: /auth}
+          - {name: out, mountPath: /out}
+          - {name: stage, mountPath: /stage}
+      outputs:
+        parameters:
+          - name: image
+            valueFrom:
+              path: /out/image
+
+    # The Kubernetes check of the Sandbox provider on eks-demo (agent-forge scripts/kubernetes-check.ts, CI mode).
+    - name: kubernetes
+      activeDeadlineSeconds: 1200
+      retryStrategy: *reclaimed
+      inputs:
+        parameters:
+          - name: image
+      # agent-ci-forge holds one check at a time: the check counts the Jobs there.
+      synchronization:
+        mutexes:
+          - name: agent-ci-forge
+      serviceAccountName: ci-forge-kube
+      automountServiceAccountToken: true
+      nodeSelector: *arm64
+      initContainers:
+        - *checkout
+        # Jobs that an earlier run left (its Pod was lost before its own cleanup).
+        - name: cleanup
+          image: &kubectl registry.k8s.io/kubectl:v1.37.2
+          command: [/bin/kubectl]
+          # kubectl finds the Pod's ServiceAccount only without a kubeconfig and without client override flags. Do not
+          # add --request-timeout or --kubeconfig: with either, kubectl v1.37 ignores KUBERNETES_SERVICE_HOST and calls
+          # localhost:8080. Command flags such as --timeout and --wait are safe.
+          args: &cleanup [--namespace=agent-ci-forge, delete, jobs, --selector=app.kubernetes.io/name=agent-forge-sandbox, --cascade=foreground, --wait=true, --timeout=180s, --ignore-not-found]
+          securityContext: *unprivileged
+          resources: *small
+      volumes:
+        - name: work
+          emptyDir: {}
+      container:
+        image: *node
+        command: [bash, -euo, pipefail, -c]
+        args:
+          - |
+            cd /work/src
+            pm=$(node -p 'require("./package.json").packageManager.split("+")[0]')
+            case "$pm" in pnpm@[0-9]*) ;; *) echo "packageManager is not a pnpm version: $pm"; exit 1 ;; esac
+            npm install --global --prefix "$HOME/pnpm" --no-fund --no-audit --allow-scripts=pnpm "$pm" > /dev/null
+            export PATH="$HOME/pnpm/bin:$PATH"
+            pnpm install --frozen-lockfile
+            # kubectl for the check's own calls; the published checksum is verified before use.
+            mkdir -p "$HOME/bin"
+            curl --fail --location --silent --show-error --connect-timeout 10 --max-time 120 \
+              https://dl.k8s.io/release/v1.37.2/bin/linux/arm64/kubectl --output "$HOME/bin/kubectl"
+            printf '%s  %s\n' fcc16f63186659d9722014b7e02d5fdd2d4e669cb8c0ab66365d7d3b8ba03509 "$HOME/bin/kubectl" \
+              | sha256sum --check --strict
+            chmod 0755 "$HOME/bin/kubectl"
+            export PATH="$HOME/bin:$PATH"
+            echo "==> test:kubernetes"; pnpm test:kubernetes
+        env:
+          - {name: HOME, value: /work/home}
+          - {name: CI, value: "true"}
+          - {name: FORGE_TEST_SANDBOX_IMAGE, value: "{{inputs.parameters.image}}"}
+          - {name: FORGE_TEST_KUBE_NAMESPACE, value: agent-ci-forge}
+          - {name: FORGE_TEST_KUBE_NODE_POOL, value: ci-sandboxes}
+        securityContext: *unprivileged
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {memory: 4Gi}
+        volumeMounts:
+          - {name: work, mountPath: /work}
+
+    # After every run that may have started the Kubernetes check: remove its Jobs, under the same mutex.
+    - name: exit
+      steps:
+        - - name: cleanup
+            template: cleanup
+            when: *kubernetes
+    - name: cleanup
+      activeDeadlineSeconds: 300
+      synchronization:
+        mutexes:
+          - name: agent-ci-forge
+      serviceAccountName: ci-forge-kube
+      automountServiceAccountToken: true
+      container:
+        image: *kubectl
+        command: [/bin/kubectl]
+        # The arguments of the cleanup init container above; the same rule on kubectl flags applies.
+        args: *cleanup
+        securityContext: *unprivileged
+        resources: *small

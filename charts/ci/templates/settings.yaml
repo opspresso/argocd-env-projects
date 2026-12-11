@@ -1,20 +1,29 @@
+{{- $namespaces := list .Release.Namespace }}
+{{- if include "ci.docker" . }}{{ $namespaces = append $namespaces .Values.docker.namespace }}{{ end }}
+{{- range $namespaces }}
+---
 # GitHub's published SSH host keys (https://api.github.com/meta), so the checkout verifies the server.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ci-known-hosts
+  namespace: {{ . }}
 data:
   known_hosts: |
-    {{- range .Values.github.knownHosts }}
+    {{- range $.Values.github.knownHosts }}
     {{ . }}
     {{- end }}
-{{- range .Values.repositories }}
+{{- end }}
+{{- range $repo := .Values.repositories }}
+{{- $namespace := include "ci.repoNamespace" (dict "root" $ "repo" $repo) }}
+{{- range prepend ($repo.extraCheckouts | default list) (dict "name" $repo.name "checkoutKeyKey" $repo.checkoutKeyKey) }}
 ---
-# The private key of the read-only deploy key of {{ .owner }}/{{ .name }} (checkout init containers only).
+# The private key of a read-only deploy key of {{ $repo.owner }}/{{ .name }} (checkout init containers only).
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
   name: ci-checkout-{{ .name }}
+  namespace: {{ $namespace }}
 spec:
   refreshInterval: 1h
   secretStoreRef:
@@ -26,4 +35,5 @@ spec:
     - secretKey: key
       remoteRef:
         key: {{ required "repositories[].checkoutKeyKey is required" .checkoutKeyKey | quote }}
+{{- end }}
 {{- end }}

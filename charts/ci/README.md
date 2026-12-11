@@ -1,45 +1,163 @@
 # charts/ci: agent* CI
 
-`charts/ci`는 agent* 저장소의 검사를 GitHub Actions 대신 Argo Workflows에서 실행합니다. 지금은 `opspresso/agent-plugins`만 연결되어 있습니다.
+`charts/ci`는 agent* 저장소의 검사를 GitHub Actions 대신 Argo Workflows에서 실행합니다. 연결된 저장소는 `opspresso/agent-plugins`와 `opspresso/agent-forge`입니다.
+
+| 저장소 | WorkflowTemplate | namespace |
+| --- | --- | --- |
+| `opspresso/agent-plugins` | `agent-plugins-verify` | `agent-ci` |
+| `opspresso/agent-forge` | `agent-forge-verify` | `agent-ci-docker`. Kubernetes 검사의 Sandbox Job은 `agent-ci-forge` |
 
 ## 흐름
 
 1. GitHub가 저장소 webhook으로 `https://ci-hooks.<hostname.public>/github`에 이벤트를 보냅니다(`eks-demo`: `https://ci-hooks.demo.opsp.dev/github`).
 2. EventSource `github`가 서명(`X-Hub-Signature-256`)을 webhook secret으로 확인하고, 맞지 않는 요청은 버립니다.
 3. 저장소 이름의 Sensor가 이벤트를 고릅니다.
-   - `pull_request`의 `opened`·`synchronize`·`reopened`: PR head commit을 검사합니다.
+   - `pull_request`의 `opened`·`synchronize`·`reopened`: PR head commit을 검사합니다. head가 그 저장소 자신의 브랜치인 PR만 받습니다.
+     fork에서 온 PR에는 CI가 돌지 않습니다.
    - `refs/heads/main`으로의 `push`(브랜치 삭제 제외): main의 새 head를 검사합니다.
-4. Sensor는 `<저장소>-verify` WorkflowTemplate을 참조하는 Workflow를 만듭니다. 전달하는 값은 `repo`·`sha`·`ref`·`event`·`pr`·`base`뿐입니다.
+4. Sensor는 `<저장소>-verify` WorkflowTemplate을 참조하는 Workflow를 그 WorkflowTemplate의 namespace에 만듭니다.
+   전달하는 값은 `repo`·`sha`·`ref`·`event`·`pr`·`base`뿐입니다.
    `base`는 비교 기준 commit입니다. PR은 `pull_request.base.sha`(base 브랜치의 끝), main push는 `before`(이전 main head)입니다.
-5. Workflow는 deploy key로 그 commit을 가져와 검사합니다. `agent-plugins-verify`는 저장소 `scripts/check.sh`의 다섯 단계를 세 step으로 실행합니다.
-   - `python`: `python3 -m unittest discover -s scripts -p 'test_*.py'`, `python3 scripts/validate.py`
-   - `node`: `node --test scripts/test_html_*.mjs`
-   - `changes`: `base`와 `sha`의 merge base 이후 변경에 대한 `git diff --check`, plugin version 경고
+5. Workflow는 deploy key로 그 commit을 가져와 검사합니다. 검사 내용은 저장소마다 다릅니다([agent-plugins-verify](#agent-plugins-verify), [agent-forge-verify](#agent-forge-verify)).
+
+webhook payload는 참고 값입니다. checkout은 template에 고정한 저장소만 가져오고, `sha`나 `base`가 40자리 commit SHA가 아니면 실패합니다.
+Sensor는 argument가 되는 payload 값마다 filter를 둡니다. 두 commit은 40자리 hex, PR 브랜치 이름(`ref`)은 `^[A-Za-z0-9._/-]{1,255}$`, PR 번호는 0보다 큰 수만 받습니다.
+문자열 filter는 모두 `{`와 `}`를 받지 않습니다. Argo controller는 global parameter 안의 `{{...}}`를 다시 평가하므로, 중괄호가 든 브랜치 이름은 controller에서 식을 실행할 수 있기 때문입니다.
+저장소 코드를 실행하는 step의 container는 AWS 권한, Kubernetes token, credential을 받지 않습니다.
+예외는 [agent-forge-verify](#agent-forge-verify)의 `publish`(코드를 실행하지 않음)와 `kubernetes`(검사용 token)뿐입니다.
+deploy key는 이름이 `checkout`으로 시작하는 init container만 mount합니다. 다만 agent-forge의 `runtime` step은 노드 root를 얻을 수 있습니다([노드 격리](#노드-격리)).
+
+step 출력도 controller가 다시 평가합니다. Argo는 task 출력(예: `tasks.publish.outputs.parameters.image`)을 다음 step의 입력에 넣을 때
+그 값 안의 `{{...}}`를 다시 치환합니다. 출력은 각 namespace의 executor token(`ci-verify`)이 WorkflowTaskResult로 씁니다. 이 token은
+만료되지 않고 노드 root로 읽을 수 있으므로, admission policy `agent-ci-task-results`가 `agent-ci`·`agent-ci-docker`에서 parameter의
+이름·값·default·globalName과 `outputs.result`·`exitCode`에 `{{`나 `}}`가 있는 task result의 생성과 수정을 거부합니다(`failurePolicy: Fail`).
+정상 출력에는 중괄호가 없습니다. `publish`는 image digest를 쓰고, `outputs.result`를 읽는 template이 없어 Argo가 step의 stdout을 모으지 않습니다.
+
+## agent-plugins-verify
+
+`agent-plugins-verify`는 저장소 `scripts/check.sh`의 다섯 단계를 세 step으로 실행합니다.
+
+- `python`: `python3 -m unittest discover -s scripts -p 'test_*.py'`, `python3 scripts/validate.py`
+- `node`: `node --test scripts/test_html_*.mjs`
+- `changes`: `base`와 `sha`의 merge base 이후 변경에 대한 `git diff --check`, plugin version 경고
 
 `changes` step의 checkout은 `base`와 `sha`를 각각 64 commit 깊이로 가져오고, merge base가 없으면 448 commit을 더 가져옵니다.
 그래도 없으면(각각 512 commit 안에 공통 조상이 없으면) 실패합니다. plugin version 경고는 `check.sh`처럼 출력만 하고 실패하지 않습니다.
 main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할 commit이 없으므로 이 두 검사를 건너뛰었다고 출력합니다.
 `changes` step의 script는 agent-plugins `scripts/check.sh` 4·5단계를 따릅니다. `check.sh`의 이 단계가 바뀌면 template도 함께 바꿉니다.
 
-webhook payload는 참고 값입니다. checkout은 template에 고정한 저장소만 가져오고, `sha`나 `base`가 40자리 commit SHA가 아니면 실패합니다.
-Sensor도 두 값이 40자리 hex인 이벤트만 받습니다.
-검사 단계는 저장소 코드를 실행하므로 AWS 권한, Kubernetes token, credential을 받지 않습니다. deploy key는 `checkout` init container만 mount합니다.
 검사 Pod는 DNS, Kubernetes API server(Argo executor의 결과 보고), 공인 주소의 SSH(22)에만 나갈 수 있습니다.
+
+## agent-forge-verify
+
+`agent-forge-verify`는 agent-forge `.github/workflows/verify.yml`의 검사를 namespace `agent-ci-docker`에서 실행합니다.
+`runtime` step은 Docker daemon이 필요하므로 Pod마다 privileged dind sidecar를 둡니다. Pod Security `baseline`인 `agent-ci`는 이 sidecar를 거부하므로
+`agent-ci-docker`(Pod Security `privileged`)를 따로 씁니다.
+
+| step | 실행 내용 | 받는 권한 |
+| --- | --- | --- |
+| `checks` | `pnpm typecheck`, `pnpm lint`, `pnpm test --maxWorkers=2`, `pnpm build` | 없음 |
+| `runtime` | `pnpm build`, agent-models build, `command`·`full`·application image build, `test:identity`·`polling`·`checkpoint`·`integration`·`git`·`gitlab`·`models`·`sandbox`·`package`. 끝에 `command` image를 handoff volume에 저장 | container에는 없음. Pod 안의 privileged Docker daemon을 쓰므로 노드 root를 얻을 수 있습니다([노드 격리](#노드-격리)) |
+| `publish` | handoff의 image를 `<scratchRegistry>/agent-forge-sandbox:<Workflow 이름>`에 push하고 digest를 출력 | ServiceAccount `ci-forge-publish`(EKS Pod Identity, scratch ECR push) |
+| `kubernetes` | `publish`의 image digest로 `pnpm test:kubernetes`(CI mode) 실행 | ServiceAccount `ci-forge-kube`의 token(`agent-ci-forge`의 Role `ci-forge-check`) |
+
+- `checks`와 `runtime`은 동시에 시작합니다. `publish`는 `runtime` 뒤에, `kubernetes`는 `publish` 뒤에 실행합니다.
+- `runtime`은 NodePool `ci-docker`(taint `opspresso.com/ci-docker`)에서 실행합니다. dind sidecar만 privileged이고, 검사 container는
+  uid 65534로 socket(group 65534)에 접근합니다.
+- `runtime`의 checkout init container는 `opspresso/agent-models`를 agent-forge `scripts/fixtures/agent-models.ref`의 commit으로 가져옵니다.
+  이 파일이 없거나 40자리 commit SHA가 아니면 `runtime`이 실패합니다.
+- `publish`는 고정한 image(`amazon/aws-cli`, `crane`)만 실행하고 저장소 코드를 실행하지 않습니다. deploy key도 mount하지 않습니다.
+  Pod Identity agent(169.254.170.23:80)에는 이 step의 Pod만 나갈 수 있습니다(NetworkPolicy `ci-publish`).
+- `publish`는 layer를 모두 담은 image만 게시합니다. `urls`가 있는 layer는 image를 실행하는 노드가 그 주소에서 받아 오기 때문입니다.
+  archive는 `runtime`의 저장소 코드가 쓰고, crane은 그 `manifest.json`을 Go로 읽습니다(key 대소문자 무시, link 따라감). 그래서 archive를
+  글자로 검사하면 crane과 다르게 읽을 수 있습니다. `publish`는 Pod 안의 registry(`crane registry serve`)에 먼저 push하고, crane이 만든
+  manifest에 `urls`가 없고 media type이 `docker save`의 세 가지뿐일 때만 그 image를 scratch ECR로 복사합니다. 아니면 실패하고 ECR에는
+  아무것도 올리지 않습니다. 이 registry는 upload를 메모리에 두므로 image가 크면 `publish`가 메모리 한도(2Gi)로 실패합니다.
+- handoff volume(PVC)은 Workflow가 끝나면 성공·실패와 관계없이 지웁니다(`volumeClaimGC: OnWorkflowCompletion`).
+- 모든 step의 Pod는 끝나면 성공·실패와 관계없이 지웁니다(`podGC: OnPodCompletion`). `kubernetes` step의 ServiceAccount token은 Pod에
+  묶여 있어 Pod와 함께 효력을 잃습니다. step의 출력은 Loki에서 읽습니다.
+- `runtime`의 script는 agent-forge `verify.yml`의 runtime job을 따릅니다. 그 파일이 남아 있는 동안에는 둘을 함께 바꿉니다.
+- `agent-ci-docker`의 Pod는 DNS, Kubernetes API server, 공인 주소의 SSH(22)·HTTP(80)·HTTPS(443)에만 나갈 수 있습니다.
+
+### 노드 격리
+
+`runtime` step의 저장소 코드는 privileged dind daemon에 container를 만들 수 있으므로 노드의 root 권한을 얻을 수 있습니다. 그래서 이 step은
+NodePool `ci-docker`에서만 실행합니다(terraform-env-opsp `demo/7-eks-shared`). CI step 중에는 `runtime`만 이 pool의 taint를 허용합니다.
+자격 증명을 가진 step(`publish`, `kubernetes`)과 GitHub Actions runner(`gha-runners`)는 이 노드에서 실행하지 않습니다.
+`scripts/ci_contract.py`가 privileged step만 이 pool에 있는지 확인합니다.
+
+노드 root로 얻을 수 있는 것은 다음과 같습니다.
+
+- 같은 노드에서 실행 중인 다른 `runtime` Pod(같은 저장소의 다른 PR이나 main)의 파일과 checkout deploy key(읽기 전용)
+- executor token `ci-verify.service-account-token`. Argo 4.1.6은 executor token을 Secret에서만 mount하므로 만료되지 않는 token입니다.
+  이 token의 권한은 `agent-ci-docker`의 `workflowtaskresults` 생성·수정뿐이고, policy `agent-ci-task-results`가 출력에 식을 넣지 못하게 합니다.
+- 노드 역할. 모든 Auto Mode 노드가 같은 역할을 씁니다. 계정의 모든 ECR 저장소에서 image를 받을 수 있고(`AmazonEC2ContainerRegistryPullOnly`,
+  `AmazonEKSWorkerNodeMinimalPolicy`), cluster access entry(EC2 유형)로 `AmazonEKSAutoNodePolicy`를 받습니다.
+- 노드의 network namespace. Pod의 NetworkPolicy가 적용되지 않으므로 다음에 닿습니다.
+  - 노드 security group이 허용하는 VPC 안의 서비스
+  - Loki push API(`addon-loki/loki:3100`). 인증(`auth_enabled: false`)과 NetworkPolicy가 없으므로 아무 stream에나 로그를 쓸 수 있습니다.
+  - 다른 노드의 Pod 중 ingress NetworkPolicy가 없는 것
+- 모든 taint를 허용하는 DaemonSet의 Pod token. eks-demo에서는 다음 둘이고, 둘 다 Node를 수정할 수 없습니다(2026-12-11 확인).
+  - `addon-alloy/alloy`: 모든 namespace의 Pod 읽기
+  - `addon-prometheus/prometheus-node-exporter`: 없음
+
+이 노드의 taint `opspresso.com/ci-docker`가 지워지면 다른 Pod가 이 노드에 배치될 수 있습니다. kubelet 자격 증명으로는 자기 노드의 taint를
+바꿀 수 없습니다(NodeRestriction). 모든 Node를 수정할 수 있는 `kube-system/efs-csi-node`는 terraform-env-demo `demo/5-eks/30-eks.tf`에 적은
+taint만 허용하므로 `ci-docker`·`gha-runners`·Agent Forge Sandbox pool에서 실행하지 않습니다. 모든 taint를 허용하는 DaemonSet을 새로 들일
+때는 그 token에 Node 수정 권한이 없는지 확인합니다.
+
+### PR의 Kubernetes 검사
+
+`publish`와 `kubernetes`는 main push에서 항상 실행합니다. PR에서는 `kubernetesCheck.onPullRequest`가 `true`일 때만 실행합니다.
+이 값은 ConfigMap `ci-settings`의 `kubernetes-on-pull-request`로 WorkflowTemplate에 전달됩니다. `false`이면 PR Workflow에서 두 step은 `Skipped`입니다.
+
+`onPullRequest`는 다음이 모두 운영 중인지 확인한 뒤에만 켭니다.
+
+- admission policy `agent-ci-forge-sandboxes`와 그 binding
+- NodePool `ci-sandboxes`와 `ci-docker`(terraform-env-opsp `demo/7-eks-shared`)
+- `agent-ci-forge`의 ResourceQuota `ci-ceiling`, NetworkPolicy `ci-sandboxes`
+- mutex `agent-ci-forge`와 Job 정리(아래)
+- Sensor의 fork PR 차단(head 저장소 filter)
+
+### Kubernetes 검사의 경계
+
+`kubernetes` step은 저장소 코드이고 `agent-ci-forge`에 Job을 만들 수 있습니다. 다음이 그 범위를 제한합니다.
+
+| 제한 | 내용 |
+| --- | --- |
+| Pod Security | `agent-ci-forge`는 `baseline`입니다 |
+| admission policy `agent-ci-forge-sandboxes`: Pod | `agent-ci-forge`의 Pod(생성·수정, ephemeral container 포함)는 `hostUsers: false`, nodeSelector `karpenter.sh/nodepool: ci-sandboxes`, toleration은 `agent-forge/workspace`(와 Kubernetes 기본 not-ready·unreachable)만, ServiceAccount `sandbox`에 token 없음, volume은 `emptyDir`만, image는 `<scratchRegistry>/agent-forge-sandbox@sha256:`로 시작하는 것만 허용합니다. `image` volume은 노드가 자기 자격 증명으로 어떤 private image든 받아 오게 하므로 거부합니다 |
+| admission policy: token | `agent-ci-forge`의 ServiceAccount token은 1시간 이하만 발급합니다. 검사는 `controller`의 token을 30분으로 요청합니다. token을 Pod나 Secret에 묶을 수는 없습니다. 묶을 대상은 같은 namespace에 있어야 하는데 검사는 다른 namespace에서 실행하고 Secret을 만들 수 없기 때문입니다 |
+| admission policy: quota | `ci-forge-kube`가 만드는 ResourceQuota는 `sandbox-count`뿐입니다. 다른 이름은 검사가 지울 수 없어서, `pods: 0` 같은 quota가 이후 검사를 모두 막을 수 있기 때문입니다 |
+| admission policy 공통 | 한 policy가 Pod·token·ResourceQuota를 모두 다룹니다(AppProject `ci`가 이 이름과 `agent-ci-task-results`만 허용). 각 규칙은 자기 resource에만 적용되므로 type checking 경고가 status에 나옵니다. 정책 평가가 실패해도 거부합니다(`failurePolicy: Fail`) |
+| RBAC | `ci-forge-kube`는 `agent-ci-forge`의 Role `ci-forge-check`만 받습니다: ServiceAccount `controller`의 token 발급, ResourceQuota 생성과 `sandbox-count`의 수정·삭제, `ci-ceiling` 읽기, Pod·Job 읽기·삭제, Event 읽기. Secret 읽기, RBAC 변경, Pod 직접 생성은 없습니다. `controller`(검사가 Forge의 Kubernetes provider에 주는 계정)는 Job 읽기·생성·삭제와 Pod 읽기·exec만 받습니다 |
+| ResourceQuota `ci-ceiling` | Pod·Job 수와 `requests.cpu`는 `maxPods`, `requests.memory`는 `maxPods`Gi, `limits.memory`는 `2 × maxPods`Gi, PVC·Service는 0입니다. CI는 이 quota를 수정할 수 없습니다. agent-forge `scripts/kubernetes-check.ts`의 CI mode는 label `ci.opspresso.com/forge-check=true`인 이 quota가 없으면 실행하지 않습니다 |
+| NetworkPolicy `ci-sandboxes` | Sandbox Pod는 연결을 받지 않고, DNS와 API server(443)에만 나갈 수 있습니다 |
+| 동시 실행 | `kubernetes` step은 mutex `agent-ci-forge`를 잡습니다. 한 번에 한 검사만 실행합니다 |
+| 정리 | `kubernetes` step은 시작 전에, exit handler는 Workflow가 끝날 때 같은 mutex 아래에서 `app.kubernetes.io/name=agent-forge-sandbox` Job을 지웁니다 |
+
+`kubernetesCheck.maxPods`는 terraform-env-opsp `ci_sandbox_max_pods`와 같게 유지합니다. NodePool `ci-sandboxes`의 node 한도가 이 값에서 나옵니다.
+scratch ECR 저장소 `agent-ci/agent-forge-sandbox`의 image는 push 후 3일이 지나면 지워집니다.
 
 ## 결과 확인
 
-저장소 쪽 안내(merge 기준, Workflow 찾기, 로그 위치)는 agent-plugins README의 [Validation](https://github.com/opspresso/agent-plugins#validation)에 있습니다. 이 절과 내용을 맞춥니다.
+저장소 쪽 안내(merge 기준, Workflow 찾기, 로그 위치)는 각 저장소 README의 Validation 절에 있습니다(예: agent-plugins
+[Validation](https://github.com/opspresso/agent-plugins#validation)). 이 절과 내용을 맞춥니다.
 
-Workflow는 성공하면 7일, 실패하면 14일 남습니다. 로그는 Loki에서도 볼 수 있습니다. merge 전에 PR head commit의 Workflow가 `Succeeded`인지 확인합니다.
+Workflow는 성공하면 7일, 실패하면 14일 남습니다. 로그는 Loki에서도 볼 수 있습니다. `agent-forge-verify`는 끝난 Pod를 바로 지우므로
+그 출력은 Loki에서만 읽을 수 있습니다. merge 전에 PR head commit의 Workflow가 `Succeeded`인지 확인합니다.
+Workflow의 namespace는 이 문서 처음의 표에 있습니다.
 
 ```bash
 kubectl -n agent-ci get workflows \
   -l ci.opspresso.com/repo=agent-plugins,ci.opspresso.com/pipeline=verify,ci.opspresso.com/sha=<head sha>
+kubectl -n agent-ci-docker get workflows \
+  -l ci.opspresso.com/repo=agent-forge,ci.opspresso.com/pipeline=verify,ci.opspresso.com/sha=<head sha>
 ```
 
 `ci.opspresso.com/sha` label은 controller가 template의 `labelsFrom`으로 붙이고, Workflow `metadata`에 같은 label이 있어도 덮어씁니다.
 다만 `templateReferencing: Strict`도 Workflow의 `spec.workflowMetadata`는 바꿀 수 있게 하므로, 이 label을 믿을 수 있는 근거는 권한입니다.
-`agent-ci`에서 Workflow를 만드는 ServiceAccount는 `ci-sensor`뿐이고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
+`agent-ci`와 `agent-ci-docker`에서 Workflow를 만드는 ServiceAccount는 `ci-sensor`뿐이고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
 
 ## 저장소 연결
 
@@ -53,11 +171,18 @@ kubectl -n agent-ci get workflows \
 | webhook 이벤트 | `Pull requests`, `Pushes` |
 | deploy key | 읽기 전용(Allow write access 끔). passphrase 없는 개인 키 파일 전체(`-----BEGIN`부터 `-----END`까지)를 Secrets Manager `/k8s/common/agent-ci-checkout/<저장소>`에 plaintext로 저장. 마지막 줄바꿈은 없어도 됩니다 |
 
+`extraCheckouts`로 다른 저장소를 함께 가져오면 그 저장소에도 같은 조건의 deploy key가 필요합니다. agent-forge는 `opspresso/agent-models`의 key를
+`/k8s/common/agent-ci-checkout/agent-models`에 둡니다.
+
 새 저장소를 연결하려면 다음을 바꿉니다.
 
-1. `charts/ci/values.yaml`의 `repositories`에 `owner`·`name`·`checkoutKeyKey`를 추가합니다.
-2. `charts/ci/files/<name>-verify.yaml`을 `agent-plugins-verify.yaml`과 같은 계약으로 만듭니다. 파일이 없으면 chart 렌더링이 실패합니다.
-3. `./scripts/test.sh`를 실행합니다.
+1. `charts/ci/values.yaml`의 `repositories`에 `owner`·`name`·`checkoutKeyKey`를 추가합니다. 필요하면 다음도 설정합니다.
+   - `docker: true`: Workflow를 `docker.namespace`에서 실행합니다. `scratchRegistry`가 필요합니다.
+   - `extraCheckouts`: 함께 가져올 저장소의 `name`과 `checkoutKeyKey`. Secret `ci-checkout-<name>`이 생깁니다.
+   - `kubernetesCheck: true`: `kubernetesCheck.namespace`와 그 경계를 만듭니다. `scratchRegistry`가 필요합니다.
+2. `charts/ci/files/<name>-verify.yaml`을 기존 verify template과 같은 계약으로 만듭니다. 파일이 없으면 chart 렌더링이 실패합니다.
+   `docker: true`이면 `metadata.namespace`를 `docker.namespace`로 적습니다.
+3. `./scripts/test.sh`를 실행합니다. `scripts/ci_contract.py`가 계약을 확인합니다.
 
 Secret이 없으면 해당 Pod가 시작하지 않습니다. webhook secret이 없으면 EventSource가 뜨지 않아 어떤 요청도 받지 않고, deploy key가 없으면 그 저장소의 verify Pod가 시작하지 않습니다.
 
@@ -76,15 +201,28 @@ webhook secret은 다음을 반드시 지킵니다.
 
 argocd-env-addons가 이 chart를 배포합니다.
 
-- ApplicationSet `agent-ci`(`addons/eks/agent-ci.yaml`): 이 chart를 namespace `agent-ci`에 동기화합니다. 클러스터 값 `hooks.host`와
-  `apiServer.cidrs`는 argocd-env-addons `env/eks-demo.yaml`에서 `helm.valuesObject`로 받습니다.
-  namespace는 `CreateNamespace=true`로 만들고, label `pod-security.kubernetes.io/enforce: baseline`은 `managedNamespaceMetadata`가 붙입니다.
-- AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci` 하나만 허용합니다. namespace 안에서는 이 chart가 만드는 종류만
-  허용합니다. chart에 새 종류를 추가하면 AppProject `ci`에도 추가합니다.
+- ApplicationSet `agent-ci`(`addons/eks/agent-ci.yaml`): 이 chart를 namespace `agent-ci`에 동기화합니다. 클러스터 값 `hooks.host`,
+  `apiServer.cidrs`, `scratchRegistry`는 argocd-env-addons `env/eks-demo.yaml`에서 `helm.valuesObject`로 받습니다.
+  namespace `agent-ci`는 `CreateNamespace=true`로 만들고, label `pod-security.kubernetes.io/enforce: baseline`은 `managedNamespaceMetadata`가 붙입니다.
+- namespace `agent-ci-docker`와 `agent-ci-forge`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
+  Argo CD가 지우지 않습니다.
+- AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`와 ValidatingAdmissionPolicy·
+  ValidatingAdmissionPolicyBinding `agent-ci-forge-sandboxes`·`agent-ci-task-results`만 허용합니다. namespace 안에서는 이 chart가 만드는 종류만 허용합니다.
+  chart에 새 종류를 추가하면 AppProject `ci`에도 추가합니다.
+- external-secrets: ClusterSecretStore `secrets-manager`가 `agent-ci`와 `agent-ci-docker`를 허용합니다.
+
+terraform-env-opsp가 AWS 자원을 만듭니다.
+
+- `demo/7-eks-shared`: Pod Identity `agent-ci-scratch-push`(`agent-ci-docker`의 `ci-forge-publish`, `agent-ci/*` ECR push만), NodePool `ci-sandboxes`와 `ci-docker`
+- `demo/8-agent-studio`: ECR 저장소 `agent-ci/agent-forge-sandbox`(IMMUTABLE, push 후 3일 지나면 삭제)
+
+순서: terraform-env-opsp를 apply하고, argocd-env-addons의 AppProject·ApplicationSet·`scratch_registry`가 동기화된 뒤에 이 chart의
+agent-forge 변경을 배포합니다. `scratchRegistry`가 비어 있으면 chart 렌더링이 실패하고, AppProject가 새 Namespace를 허용하지 않으면 동기화가 실패합니다.
+두 경우 모두 agent-plugins CI의 변경도 함께 멈춥니다.
 
 ## 후속 작업
 
-- SecretStore 범위 축소: 지금은 `agent-ci`가 플랫폼 ClusterSecretStore `secrets-manager`를 씁니다. 이 store는 namespace 단위로 허용하므로
-  `agent-ci`는 `/k8s/common/*`의 어떤 값도 참조할 수 있습니다. 현재 경계는 검토한 `charts/ci`만 ExternalSecret을 만들고 verify Pod에는
-  Kubernetes token이 없다는 점입니다. `agent-ci`의 namespaced SecretStore와 `/k8s/common/agent-ci*`만 읽는 IAM role(assume)로 좁힙니다.
-  IAM role은 Terraform 변경이 필요하므로 phase 1에 포함하지 않았습니다.
+- SecretStore 범위 축소: 지금은 `agent-ci`와 `agent-ci-docker`가 플랫폼 ClusterSecretStore `secrets-manager`를 씁니다. 이 store는 namespace
+  단위로 허용하므로 두 namespace는 `/k8s/common/*`의 어떤 값도 참조할 수 있습니다. 현재 경계는 검토한 `charts/ci`만 ExternalSecret을 만들고,
+  저장소 코드를 실행하는 step에는 ExternalSecret을 만들 수 있는 token이 없다는 점입니다. namespaced SecretStore와 `/k8s/common/agent-ci*`만 읽는
+  IAM role(assume)로 좁힙니다. IAM role은 Terraform 변경이 필요하므로 아직 포함하지 않았습니다.
