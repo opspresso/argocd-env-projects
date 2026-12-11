@@ -98,6 +98,14 @@ class CheckApplication(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(field, result.stderr)
 
+    def test_a_workflow_without_either_runtime_stops_the_step(self):
+        # Both forms are optional parameters, so Argo no longer refuses a Workflow without them.
+        env = {"APPLICATION_SHA256": self.sha256, "PLATFORMS": '["linux/arm64"]', "RUNTIME": "", "RUNTIME_B64": ""}
+        result = subprocess.run(["sh", "-euc", self.script], env={"PATH": os.environ["PATH"], **env}, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("neither runtime-b64 nor runtime", result.stdout)
+        self.assertFalse((self.work / "kind").exists())
+
     def test_a_runtime_that_is_not_base64_json_stops_the_step(self):
         # base64 -d of some implementations skips characters outside the alphabet; the JSON reads then fail.
         for value in ("not base64!", encode("not json")):
@@ -111,13 +119,15 @@ class CheckApplication(unittest.TestCase):
 class TargetScript(unittest.TestCase):
     """target.sh decodes the Target, the application and the artifact before any step uses them."""
 
-    def source(self, env):
+    def source(self, env, check=True):
         script = f". {shlex.quote(str(FILES / 'target.sh'))}\nprintf '%s' \"$TARGET\" > \"$OUT/target\"\n" \
                  "printf '%s' \"${APPLICATION:-}\" > \"$OUT/application\"\nprintf '%s' \"${ARTIFACT:-}\" > \"$OUT/artifact\"\n" \
                  "sh -c 'printf %s \"$TARGET\"' > \"$OUT/exported\"\n"
         with tempfile.TemporaryDirectory() as out:
             result = subprocess.run(["sh", "-euc", script], env={"PATH": os.environ["PATH"], "PROJECT": "todo", "ENVIRONMENT": "dev",
                                                                  "TARGET_KIND": "aws-eb", "OUT": out, **env}, capture_output=True, text=True, timeout=30)
+            if not check:
+                return result
             self.assertEqual(result.returncode, 0, result.stderr)
             return {name: (Path(out) / name).read_text() for name in ("target", "application", "artifact", "exported")}
 
@@ -133,6 +143,17 @@ class TargetScript(unittest.TestCase):
         target = json.dumps({"kind": "aws-eb"})
         self.assertEqual(self.source({"TARGET": target})["target"], target)
 
+    def test_a_workflow_without_either_form_stops_the_step(self):
+        target = encode(json.dumps({"kind": "aws-eb"}))
+        cases = {"no target": {"TARGET": "", "TARGET_B64": ""},
+                 "deploy without application": {"TARGET_B64": target, "APPLICATION": "", "APPLICATION_B64": "", "ARTIFACT_B64": encode("{}")},
+                 "deploy without artifact": {"TARGET_B64": target, "APPLICATION_B64": encode("{}"), "ARTIFACT": "", "ARTIFACT_B64": ""}}
+        for name, env in cases.items():
+            with self.subTest(name):
+                result = self.source(env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("The Workflow has neither", result.stdout)
+
     def test_a_remove_step_has_only_the_target(self):
         target = json.dumps({"kind": "aws-eb"})
         decoded = self.source({"TARGET": "", "TARGET_B64": encode(target)})
@@ -142,12 +163,14 @@ class TargetScript(unittest.TestCase):
 class AppDeployRender(unittest.TestCase):
     """The deploy step renders the same values from the encoded and the plain declaration, braces included."""
 
-    def render(self, env):
+    def render(self, env, check=True):
         script = step("app-deploy", "deploy", init="render")
         with tempfile.TemporaryDirectory() as work:
             # /work/ first: the checkout path can hold /work/ (GitHub Actions: /home/runner/work/...).
             script = script.replace("/work/", f"{work}/").replace("/etc/delivery-scripts/", f"{FILES}/")
             result = subprocess.run(["sh", "-euc", script], env={"PATH": os.environ["PATH"], "HOME": "/tmp", **env}, capture_output=True, text=True, timeout=30)
+            if not check:
+                return result
             self.assertEqual(result.returncode, 0, result.stderr)
             return Path(work, "app.yaml").read_text()
 
@@ -158,6 +181,9 @@ class AppDeployRender(unittest.TestCase):
         env = {"PROJECT": "todo", "ENVIRONMENT": "dev", "DEPLOYMENT": "11111111-1111-4111-8111-111111111111", "REGISTRY": "nexus.example/runway-images",
                "IMAGE": "nexus.example/runway-images/todo@sha256:" + "a" * 64, "HOST": "todo-dev.apps.example"}
         encoded = self.render({**env, "APPLICATION": "", "APPLICATION_B64": encode(application)})
+        refused = self.render({**env, "APPLICATION": "", "APPLICATION_B64": ""}, check=False)
+        self.assertNotEqual(refused.returncode, 0, "without either form the step writes no app.yaml")
+        self.assertIn("neither application-b64 nor application", refused.stdout)
         self.assertEqual(encoded, self.render({**env, "APPLICATION": application, "APPLICATION_B64": ""}))
         self.assertIn("Hello {{name}}", encoded)
 

@@ -193,6 +193,7 @@ spec:
             fi
             # Agent Runway sends the runtime base64-encoded (runtime-b64); RUNTIME holds the plain JSON of earlier releases.
             if [ -n "$RUNTIME_B64" ]; then RUNTIME=$(printf '%s' "$RUNTIME_B64" | base64 -d); fi
+            [ -n "$RUNTIME" ] || { echo "The Workflow has neither runtime-b64 nor runtime"; exit 1; }
             printf '%s' "$RUNTIME" > /work/runtime.json
             # The image references of agent-runway IMAGE_REFERENCE: no brace, quote, space or line break.
             image_ref='\A(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?\z'
