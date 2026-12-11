@@ -5,9 +5,10 @@
 # check-application refuses outputs other than the values later tasks expect. These policies refuse what reaches
 # app-delivery anyway.
 #
-# A Workflow: it names a WorkflowTemplate and gives literal parameter values, the shape that Agent Runway and the
-# env-cleanup CronWorkflow create. No other spec field can replace a template's steps, and no parameter reads its value
-# from elsewhere (valueFrom) or passes an artifact. No parameter holds an opening double brace. The plain JSON
+# A Workflow: it names a WorkflowTemplate of app-delivery and gives literal parameter values, the shape that Agent
+# Runway and the env-cleanup CronWorkflow create. No other spec field can replace a template's steps, no reference
+# reaches a ClusterWorkflowTemplate (clusterScope), and no parameter reads its value from elsewhere (valueFrom) or
+# passes an artifact. No parameter holds an opening double brace. The plain JSON
 # parameters of the Agent Runway releases before the encoded form can end in a closing double brace, and no template
 # puts a parameter right after another one, so the closing braces alone are allowed. Only creation counts: Agent Runway
 # cannot update a Workflow, and the controller's updates keep the arguments.
@@ -34,6 +35,10 @@ spec:
       message: Workflow arguments in app-delivery contain no double braces. Agent Runway sends user text base64-encoded.
     - expression: object.spec.all(field, field in ['workflowTemplateRef', 'arguments'])
       message: Workflows in app-delivery set only workflowTemplateRef and arguments.
+    - expression: >-
+        !has(object.spec.workflowTemplateRef) || !has(object.spec.workflowTemplateRef.clusterScope) ||
+        !object.spec.workflowTemplateRef.clusterScope
+      message: Workflows in app-delivery run a WorkflowTemplate of app-delivery, not a ClusterWorkflowTemplate.
     - expression: >-
         !has(object.spec.arguments) || !has(object.spec.arguments.parameters) ||
         object.spec.arguments.parameters.all(p, !has(p.valueFrom))

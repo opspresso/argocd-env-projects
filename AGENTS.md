@@ -60,9 +60,9 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   reads (`test`, `kind`, `test-image`, `build-image`) unless they match their pattern, and the `when` expressions
   compare them unquoted. Every step output is flat; `scripts/workflow_contract.py` lists each output with the lines
   that write it. Admission policies cover `app-delivery`: `app-delivery-arguments` admits a Workflow with only
-  `workflowTemplateRef` and `arguments`, literal parameter values without `{{`, and no argument artifacts;
-  `app-delivery-task-results` admits a task result without `{{` or `}}`, with `test` and `live` true or false, `kind`
-  container or artifact, and no output artifacts. AppProject `delivery` (argocd-env-addons `charts/argo-cd`) allows
+  `workflowTemplateRef` (no `clusterScope`) and `arguments`, literal parameter values without `{{`, and no argument
+  artifacts; `app-delivery-task-results` admits a task result without `{{` or `}}`, with `test` and `live` true or
+  false, `kind` container or artifact, and no output artifacts. AppProject `delivery` (argocd-env-addons `charts/argo-cd`) allows
   them by name. `scripts/workflow_contract.py` checks the decoding and the outputs, and `scripts/test_parameters.py`
   runs the steps with both forms.
 - Keep the WorkflowTemplate names, parameters, results and DAG task names of the Workflow contract in
