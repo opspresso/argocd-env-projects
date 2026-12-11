@@ -12,9 +12,10 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   `projects/<slug>/<env>/resources.yaml` and `projects/<slug>/<env>/resources/<name>.yaml` only by the `write` step of the `resource-sync` workflow. Never edit, add or
   rename these files by hand; change the app's `application.yaml` or its resources in Agent Runway instead.
 - `charts/app`, `charts/delivery` and `charts/ci` change through reviewed pull requests.
-- The Argo CD AppProjects, the `app-delivery` Application and the `projects` ApplicationSet live in `argocd-env-apps`
-  (`charts/agent-runway`, `env/`). Change them there. No repository lists the environments: Agent Runway owns them,
-  and every `projects/<slug>/<env>` directory it writes is one.
+- The Argo CD AppProjects `projects`, `delivery` and `ci` live in `argocd-env-addons` (`charts/argo-cd`). The
+  `app-delivery` Application and the `projects` ApplicationSet live in `argocd-env-apps` (`charts/agent-runway`, `env/`).
+  Change them there. No repository lists the environments: Agent Runway owns them, and every `projects/<slug>/<env>`
+  directory it writes is one.
 
 ## Invariants
 
@@ -51,6 +52,19 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - `charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml` are static. Argo's `{{...}}` parameters must not
   pass through Helm; cluster values reach the steps through ConfigMap `delivery-settings`, and the shared scripts
   (`render.jq`, `check-resources.sh`, `commit.sh`) through ConfigMap `delivery-scripts`.
+- The Argo controller evaluates double-brace text in the parameter values and the task outputs that it substitutes.
+  Agent Runway sends the parameters that carry user text base64-encoded (`runtime-b64`, `application-b64`,
+  `artifact-b64`, `target-b64`; `resource-sync` `manifest`), and every step decodes them in its script, `target.sh` or
+  `artifacts.py`. The plain `runtime`, `application`, `artifact` and `target` are the form of earlier Agent Runway
+  releases; both forms stay optional until that form goes. `check-application` refuses the outputs that a later task
+  reads (`test`, `kind`, `test-image`, `build-image`) unless they match their pattern, and the `when` expressions
+  compare them unquoted. Every step output is flat; `scripts/workflow_contract.py` lists each output with the lines
+  that write it. Admission policies cover `app-delivery`: `app-delivery-arguments` admits a Workflow with only
+  `workflowTemplateRef` (no `clusterScope`) and `arguments`, literal parameter values without `{{`, and no argument
+  artifacts; `app-delivery-task-results` admits a task result without `{{` or `}}`, with `test` and `live` true or
+  false, `kind` container or artifact, and no output artifacts. AppProject `delivery` (argocd-env-addons `charts/argo-cd`) allows
+  them by name. `scripts/workflow_contract.py` checks the decoding and the outputs, and `scripts/test_parameters.py`
+  runs the steps with both forms.
 - Keep the WorkflowTemplate names, parameters, results and DAG task names of the Workflow contract in
   agent-platform `docs/APP_DELIVERY.md#workflow` (`app-build-v2`: `checkout`, `check-application`, `test`, `build`, `build-artifact`, `publish-image`, `publish-artifact`; `app-deploy`:
   `deploy`, `verify`; `app-remove`: `remove`, `verify`; `resource-sync`: `write`). Agent Runway submits them and maps failed tasks to its steps.

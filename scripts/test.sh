@@ -13,6 +13,7 @@ python3 scripts/test_native_artifacts.py
 python3 scripts/test_http_health.py
 python3 scripts/test_eb_isolation.py
 python3 scripts/test_vmss.py
+python3 scripts/test_parameters.py
 # A workload values file without a host.
 hostless=$(mktemp); trap 'rm -f "$hostless"' EXIT
 
@@ -30,6 +31,7 @@ app() {
 expect() { if grep -qE -- "$2" <<<"$3"; then pass "$1"; else fail "$1"; fi; }
 refuse() { if grep -qE -- "$2" <<<"$3"; then fail "$1"; else pass "$1"; fi; }
 fails() { local name=$1 pattern=$2; shift 2; local out; if out=$("$@" 2>&1); then fail "$name (rendered)"; elif grep -q -- "$pattern" <<<"$out"; then pass "$name"; else fail "$name ($out)"; fi; }
+same() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 ($3)"; fi; }
 
 # The deploy step renders the values with charts/delivery/files/render.jq; the fixtures must be its output.
 render() {
@@ -204,7 +206,7 @@ contract=$(python3 scripts/workflow_contract.py)
 line() { grep -E "^$1 $2( |$)" <<<"$contract" | cut -d' ' -f3-; }
 build_yaml=$(cat charts/delivery/files/app-build-v2.yaml)
 expect "app-build-v2 keeps the step names Agent Runway maps" '^checkout check-application test build build-artifact publish-image publish-artifact$' "$(line app-build-v2 tasks)"
-expect "app-build-v2 takes the source archive and its commit" '^release project source revision applicationSha256 runtime platforms pipeline$' "$(line app-build-v2 parameters)"
+expect "app-build-v2 takes the source archive and its commit" '^release project source revision applicationSha256 runtime runtime-b64 platforms pipeline$' "$(line app-build-v2 parameters)"
 expect "app-build-v2 returns revision and its artifact identity" '^artifact image revision$' "$(line app-build-v2 outputs)"
 expect "builds from an archive are not serialized" '^$' "$(line app-build-v2 mutexes)"
 expect "the archive checkout has its ServiceAccount" '^delivery-source$' "$(yq 'select(.kind == "ServiceAccount" and .metadata.name == "delivery-source") | .metadata.name' <<<"$delivery")"
@@ -215,7 +217,7 @@ expect "each platform builds on a node of its architecture" 'inputs.parameters.a
 expect "steps run one at a time on the ReadWriteOnce work volume" '^1$' "$(yq '.spec.templates[] | select(.name == "release") | .parallelism' charts/delivery/files/app-build-v2.yaml)"
 refuse "no platform is emulated" 'qemu|binfmt' "$build_yaml"
 expect "app-deploy keeps the step names Agent Runway maps" '^deploy verify$' "$(line app-deploy tasks)"
-expect "app-deploy takes Agent Runway's parameters" '^deployment project environment image application host$' "$(line app-deploy parameters)"
+expect "app-deploy takes Agent Runway's parameters" '^deployment project environment image application application-b64 host$' "$(line app-deploy parameters)"
 expect "app-deploy returns url" '^url$' "$(line app-deploy outputs)"
 expect "app-remove keeps the step names Agent Runway maps, then cleans up" '^remove verify cleanup$' "$(line app-remove tasks)"
 expect "app-remove takes Agent Runway's parameters" '^deployment project environment$' "$(line app-remove parameters)"
@@ -231,18 +233,115 @@ expect "only deploy, remove, write and prune hold the deploy key, as delivery-gi
 expect "a changed declaration exits 3 for Agent Runway" 'exit 3' "$build_yaml"
 expect "a missing declaration exits 4 for Agent Runway" 'exit 4' "$build_yaml"
 expect "app-deploy-eb keeps app-deploy's step names" '^deploy verify$' "$(line app-deploy-eb tasks)"
-expect "app-deploy-eb takes the native artifact and Target" '^deployment project environment artifact application host target$' "$(line app-deploy-eb parameters)"
+expect "app-deploy-eb takes the native artifact and Target" '^deployment project environment artifact artifact-b64 application application-b64 host target target-b64$' "$(line app-deploy-eb parameters)"
 expect "app-deploy-eb returns url" '^url$' "$(line app-deploy-eb outputs)"
 expect "app-remove-eb keeps app-remove's step names" '^remove verify$' "$(line app-remove-eb tasks)"
-expect "app-remove-eb takes app-remove's parameters and the Target" '^deployment project environment target$' "$(line app-remove-eb parameters)"
+expect "app-remove-eb takes app-remove's parameters and the Target" '^deployment project environment target target-b64$' "$(line app-remove-eb parameters)"
 expect "app-deploy-vmss keeps app-deploy-eb's step names" '^deploy verify$' "$(line app-deploy-vmss tasks)"
-expect "app-deploy-vmss takes app-deploy-eb's parameters" '^deployment project environment artifact application host target$' "$(line app-deploy-vmss parameters)"
+expect "app-deploy-vmss takes app-deploy-eb's parameters" '^deployment project environment artifact artifact-b64 application application-b64 host target target-b64$' "$(line app-deploy-vmss parameters)"
 expect "app-deploy-vmss returns url" '^url$' "$(line app-deploy-vmss outputs)"
 expect "app-remove-vmss keeps app-remove-eb's step names" '^remove verify$' "$(line app-remove-vmss tasks)"
-expect "app-remove-vmss takes app-remove-eb's parameters" '^deployment project environment target$' "$(line app-remove-vmss parameters)"
+expect "app-remove-vmss takes app-remove-eb's parameters" '^deployment project environment target target-b64$' "$(line app-remove-vmss parameters)"
 for name in app-deploy-eb app-remove-eb app-deploy-vmss app-remove-vmss; do
   expect "$name shares the environment mutex" '^deploy-\{\{workflow\.parameters\.project\}\}-\{\{workflow\.parameters\.environment\}\}$' "$(line $name mutexes)"
 done
+# The controller evaluates double-brace text that reaches its substitution. Agent Runway's encoded parameters reach
+# every step that reads user text (workflow_contract.py), and two admission policies refuse what is left in
+# app-delivery: a Workflow argument with an opening double brace, and a task result with double braces.
+expect "every step that reads user text decodes the encoded parameter" \
+  '^app-build-v2:check-application:RUNTIME app-build-v2:publish-artifact:RUNTIME app-deploy:deploy:APPLICATION app-deploy:verify:APPLICATION ' \
+  "$(line all encoded-readers)"
+policy() { yq "select(.kind == \"ValidatingAdmissionPolicy\" and .metadata.name == \"$1\") | $2" <<<"$delivery"; }
+binding() { yq "select(.kind == \"ValidatingAdmissionPolicyBinding\" and .spec.policyName == \"$1\") | $2" <<<"$delivery"; }
+for name in app-delivery-arguments app-delivery-task-results; do
+  expect "$name covers app-delivery only and fails closed" '^app-delivery Fail$' \
+    "$(policy "$name" '.spec.matchConstraints.namespaceSelector.matchLabels."kubernetes.io/metadata.name" + " " + .spec.failurePolicy')"
+  expect "$name denies through one binding for every request" '^Deny none$' \
+    "$(binding "$name" '(.spec.validationActions | join(",")) + " " + (.spec.matchResources // "none")')"
+done
+expect "app-delivery-arguments checks every Workflow creation" '^argoproj.io workflows CREATE$' \
+  "$(policy app-delivery-arguments '.spec.matchConstraints.resourceRules[] | (.apiGroups | join(",")) + " " + (.resources | join(",")) + " " + (.operations | join(","))')"
+# One validation per rule, each with its own message: the expression of each message, exactly.
+rules() {
+  local name=$1; shift
+  same "$name has one validation per rule" "$(($# / 2))" "$(policy "$name" '.spec.validations | length')"
+  while [ $# -gt 0 ]; do
+    same "$name: $1" "$2" "$(policy "$name" ".spec.validations[] | select(.message == \"$1\") | .expression")"
+    shift 2
+  done
+}
+rules app-delivery-arguments \
+  "Workflow arguments in app-delivery contain no double braces. Agent Runway sends user text base64-encoded." \
+  "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, ([p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : ''] + (has(p.enum) ? p.enum : [])) .all(s, !s.contains('{{')))" \
+  "Workflows in app-delivery set only workflowTemplateRef and arguments." \
+  "object.spec.all(field, field in ['workflowTemplateRef', 'arguments'])" \
+  "Workflows in app-delivery run a WorkflowTemplate of app-delivery, not a ClusterWorkflowTemplate." \
+  "!has(object.spec.workflowTemplateRef) || !has(object.spec.workflowTemplateRef.clusterScope) || !object.spec.workflowTemplateRef.clusterScope" \
+  "Workflow parameters in app-delivery give their values, not valueFrom." \
+  "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, !has(p.valueFrom))" \
+  "Workflows in app-delivery pass no artifacts." \
+  "!has(object.spec.arguments) || !has(object.spec.arguments.artifacts) || size(object.spec.arguments.artifacts) == 0"
+expect "app-delivery-task-results checks every task result write" '^argoproj.io workflowtaskresults CREATE,UPDATE$' \
+  "$(policy app-delivery-task-results '.spec.matchConstraints.resourceRules[] | (.apiGroups | join(",")) + " " + (.resources | join(",")) + " " + (.operations | join(","))')"
+rules app-delivery-task-results \
+  "Task result parameters in app-delivery contain no double braces." \
+  "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, [p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : '', has(p.globalName) ? p.globalName : ''] .all(s, !s.contains('{{') && !s.contains('}}')))" \
+  "Task result output and exit code in app-delivery contain no double braces." \
+  "!has(object.outputs) || [has(object.outputs.result) ? object.outputs.result : '', has(object.outputs.exitCode) ? object.outputs.exitCode : ''] .all(s, !s.contains('{{') && !s.contains('}}'))" \
+  "Task result outputs test and live in app-delivery are true or false." \
+  "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, !(p.name in ['test', 'live']) || !has(p.value) || p.value in ['true', 'false'])" \
+  "Task result output kind in app-delivery is container or artifact." \
+  "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, p.name != 'kind' || !has(p.value) || p.value in ['container', 'artifact'])" \
+  "Task results in app-delivery carry no output artifacts." \
+  "!has(object.outputs) || !has(object.outputs.artifacts) || size(object.outputs.artifacts) == 0"
+# The env-cleanup CronWorkflow creates its Workflows with the spec shape that app-delivery-arguments admits: another
+# field there would make the policy refuse every run, and no one would see it.
+same "the env-cleanup CronWorkflow creates the Workflow shape that app-delivery-arguments admits" workflowTemplateRef \
+  "$(yq 'select(.kind == "CronWorkflow") | .spec.workflowSpec | keys | join(",")' <<<"$delivery")"
+expect "every output of the delivery steps is listed with its writers" \
+  '^app-build-v2:checkout:revision app-build-v2:check-application:test-image app-build-v2:check-application:test app-build-v2:check-application:kind app-build-v2:check-application:build-image app-build-v2:check-application:arch app-build-v2:publish-image:image app-build-v2:publish-artifact:artifact app-deploy:verify:url app-deploy-eb:verify:url app-deploy-vmss:verify:url resource-sync:write:empty env-cleanup:scan:environments env-cleanup:live:live$' \
+  "$(line all flat-outputs)"
+# Each change below breaks one rule of the delivery output contract; workflow_contract.py must refuse it.
+contract_copy=$(mktemp -d)
+delivery_contract_refuses() {
+  local name=$1 file=$2 old=$3 new=$4 pattern=$5
+  rm -rf "$contract_copy" && mkdir -p "$contract_copy/charts/delivery" "$contract_copy/scripts"
+  cp -R charts/delivery/files "$contract_copy/charts/delivery/files" && cp scripts/workflow_contract.py "$contract_copy/scripts/"
+  python3 -c 'import sys
+path, old, new = sys.argv[1:]
+text = open(path).read()
+assert text.count(old) == 1, f"{old!r} is not once in {path}"
+open(path, "w").write(text.replace(old, new))' "$contract_copy/charts/delivery/files/$file" "$old" "$new" || { fail "the output contract refuses $name (no change)"; return; }
+  fails "the output contract refuses $name" "$pattern" sh -c "cd '$contract_copy' && python3 scripts/workflow_contract.py"
+}
+delivery_contract_refuses "an output written before its check" app-build-v2.yaml \
+  "printf '%s\\n' \"\$kind\" > /work/kind" "jq -r '.build.kind' /work/runtime.json > /work/kind" "writes kind"
+delivery_contract_refuses "an unlisted output" env-cleanup.yaml \
+  "          - name: live
+            valueFrom:
+              path: /tmp/live" "          - name: live
+            valueFrom:
+              path: /tmp/live
+          - name: note
+            valueFrom:
+              path: /tmp/note" "differ from FLAT_OUTPUTS: \['env-cleanup:live:note'\]"
+delivery_contract_refuses "an unlisted writer" env-cleanup.yaml 'echo false > /tmp/live' 'echo "$objects" > /tmp/live' \
+  "differ from FLAT_OUTPUTS: \['env-cleanup:live:live'\]"
+delivery_contract_refuses "an output that is not read from a file" env-cleanup.yaml \
+  "            valueFrom:
+              path: /tmp/live" "            valueFrom:
+              expression: inputs.parameters.project" "an output not read from a file"
+delivery_contract_refuses "an output artifact" env-cleanup.yaml \
+  "      outputs:
+        parameters:
+          - name: live" "      outputs:
+        artifacts:
+          - {name: objects, path: /tmp/objects}
+        parameters:
+          - name: live" "outputs other than parameters"
+delivery_contract_refuses "a step's standard output as a result" env-cleanup.yaml \
+  "{{steps.live.outputs.parameters.live}} == false" "{{steps.live.outputs.result}} == false" "a reference to outputs.result"
+rm -rf "$contract_copy"
 expect "VM Target steps act as delivery-target" '^app-deploy-eb:deploy app-deploy-eb:verify app-remove-eb:remove app-remove-eb:verify app-deploy-vmss:deploy app-deploy-vmss:verify app-remove-vmss:remove app-remove-vmss:verify$' "$(line all delivery-target)"
 expect "app-deploy-eb verifies the native artifact before bundling" 'artifacts.py download' "$(cat charts/delivery/files/app-deploy-eb.yaml)"
 expect "app-deploy-vmss verifies the native artifact before uploading" 'artifacts.py download' "$(cat charts/delivery/files/app-deploy-vmss.yaml)"

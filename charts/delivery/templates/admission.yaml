@@ -1,0 +1,112 @@
+# The Argo controller substitutes the Workflow parameters and the step outputs into the WorkflowTemplates, and it
+# evaluates double-brace text that reaches its substitution, expressions included. One expression can stop the
+# controller, and with it every Workflow of the cluster. Agent Runway sends the parameters that carry user text
+# base64-encoded (runtime-b64, application-b64, artifact-b64, target-b64; resource-sync's manifest), and
+# check-application refuses outputs other than the values later tasks expect. These policies refuse what reaches
+# app-delivery anyway.
+#
+# A Workflow: it names a WorkflowTemplate of app-delivery and gives literal parameter values, the shape that Agent
+# Runway and the env-cleanup CronWorkflow create. No other spec field can replace a template's steps, no reference
+# reaches a ClusterWorkflowTemplate (clusterScope), and no parameter reads its value from elsewhere (valueFrom) or
+# passes an artifact. No parameter holds an opening double brace. The plain JSON
+# parameters of the Agent Runway releases before the encoded form can end in a closing double brace, and no template
+# puts a parameter right after another one, so the closing braces alone are allowed. Only creation counts: Agent Runway
+# cannot update a Workflow, and the controller's updates keep the arguments.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: app-delivery-arguments
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+    resourceRules:
+      - apiGroups: [argoproj.io]
+        apiVersions: ["*"]
+        resources: [workflows]
+        operations: [CREATE]
+  validations:
+    - expression: >-
+        !has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p,
+        ([p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : ''] + (has(p.enum) ? p.enum : []))
+        .all(s, !s.contains('{{ "{{" }}')))
+      message: Workflow arguments in app-delivery contain no double braces. Agent Runway sends user text base64-encoded.
+    - expression: object.spec.all(field, field in ['workflowTemplateRef', 'arguments'])
+      message: Workflows in app-delivery set only workflowTemplateRef and arguments.
+    - expression: >-
+        !has(object.spec.workflowTemplateRef) || !has(object.spec.workflowTemplateRef.clusterScope) ||
+        !object.spec.workflowTemplateRef.clusterScope
+      message: Workflows in app-delivery run a WorkflowTemplate of app-delivery, not a ClusterWorkflowTemplate.
+    - expression: >-
+        !has(object.spec.arguments) || !has(object.spec.arguments.parameters) ||
+        object.spec.arguments.parameters.all(p, !has(p.valueFrom))
+      message: Workflow parameters in app-delivery give their values, not valueFrom.
+    - expression: >-
+        !has(object.spec.arguments) || !has(object.spec.arguments.artifacts) || size(object.spec.arguments.artifacts) == 0
+      message: Workflows in app-delivery pass no artifacts.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: app-delivery-arguments
+spec:
+  policyName: app-delivery-arguments
+  validationActions: [Deny]
+---
+# A task result: no string that the controller reads from it holds double braces. The executor of each step writes
+# its result with the step's ServiceAccount token, and the controller puts a task output into the inputs of the next
+# step. No output here holds braces (scripts/workflow_contract.py lists each one and its writer): a revision, an image
+# digest reference, the flat artifact JSON, the https URL of a host name, true or false, a build kind, an image
+# reference, an architecture and the environment list of env-cleanup. No template reads outputs.result, so Argo
+# captures no step output.
+# The outputs that a `when` expression compares unquoted hold only their values: test and live are true or false, and
+# kind is container or artifact. A parameter without a value is one that the step did not write before it failed.
+# A task result carries no output artifact: no template declares one, and the controller has no artifact repository
+# or log archive. An output artifact would carry a key that the controller resolves in a repository.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: app-delivery-task-results
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+    resourceRules:
+      - apiGroups: [argoproj.io]
+        apiVersions: ["*"]
+        resources: [workflowtaskresults]
+        operations: [CREATE, UPDATE]
+  validations:
+    - expression: >-
+        !has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p,
+        [p.name, has(p.value) ? p.value : '', has(p.default) ? p.default : '', has(p.globalName) ? p.globalName : '']
+        .all(s, !s.contains('{{ "{{" }}') && !s.contains('{{ "}}" }}')))
+      message: Task result parameters in app-delivery contain no double braces.
+    - expression: >-
+        !has(object.outputs) ||
+        [has(object.outputs.result) ? object.outputs.result : '', has(object.outputs.exitCode) ? object.outputs.exitCode : '']
+        .all(s, !s.contains('{{ "{{" }}') && !s.contains('{{ "}}" }}'))
+      message: Task result output and exit code in app-delivery contain no double braces.
+    - expression: >-
+        !has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p,
+        !(p.name in ['test', 'live']) || !has(p.value) || p.value in ['true', 'false'])
+      message: Task result outputs test and live in app-delivery are true or false.
+    - expression: >-
+        !has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p,
+        p.name != 'kind' || !has(p.value) || p.value in ['container', 'artifact'])
+      message: Task result output kind in app-delivery is container or artifact.
+    - expression: >-
+        !has(object.outputs) || !has(object.outputs.artifacts) || size(object.outputs.artifacts) == 0
+      message: Task results in app-delivery carry no output artifacts.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: app-delivery-task-results
+spec:
+  policyName: app-delivery-task-results
+  validationActions: [Deny]

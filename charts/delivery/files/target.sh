@@ -6,8 +6,28 @@
 # A Target in another AWS account has externalId (agent-platform docs/APP_DELIVERY.md, 외부 계정), which that account's trust
 # policy requires.
 
+# Agent Runway sends the parameters that carry user text (an install script, Variables) base64-encoded: target-b64,
+# application-b64 and artifact-b64, which the steps pass as TARGET_B64, APPLICATION_B64 and ARTIFACT_B64. The Argo
+# controller evaluates double-brace text in the parameter values it substitutes, and base64 has none. Decode them
+# before any check. TARGET, APPLICATION and ARTIFACT hold the plain parameters of the releases before the encoded form.
+if [ -n "${TARGET_B64:-}" ]; then TARGET=$(printf '%s' "$TARGET_B64" | base64 -d); export TARGET; fi
+if [ -n "${APPLICATION_B64:-}" ]; then APPLICATION=$(printf '%s' "$APPLICATION_B64" | base64 -d); export APPLICATION; fi
+if [ -n "${ARTIFACT_B64:-}" ]; then ARTIFACT=$(printf '%s' "$ARTIFACT_B64" | base64 -d); export ARTIFACT; fi
+# Both forms are optional parameters, so a Workflow can lack both: refuse it. Only the deploy steps (which set
+# APPLICATION_B64) read the application and the artifact.
+[ -n "${TARGET:-}" ] || { echo "The Workflow has neither target-b64 nor target"; exit 1; }
+if [ -n "${APPLICATION_B64+set}" ] && { [ -z "${APPLICATION:-}" ] || [ -z "${ARTIFACT:-}" ]; }; then
+  echo "The Workflow has neither application-b64 nor application, or neither artifact-b64 nor artifact"; exit 1
+fi
+
 printf '%s' "$PROJECT" | grep -qE '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' || { echo "Invalid project $PROJECT"; exit 1; }
 printf '%s' "$ENVIRONMENT" | grep -qE '^[a-z][a-z0-9]{1,11}$' || { echo "Invalid environment $ENVIRONMENT"; exit 1; }
+# The deploy and verify steps get HOST, and verify reports https://$HOST as its output url: only DNS name characters, so
+# that admission policy app-delivery-task-results admits it. The Target checks the full name (eb-stack.yaml Host,
+# vmss-deploy.py plan).
+if [ -n "${HOST+set}" ]; then
+  case "$HOST" in ""|*[!a-z0-9.-]*) echo "Invalid host $HOST"; exit 1 ;; esac
+fi
 printf '%s' "$TARGET" | jq -e --arg kind "$TARGET_KIND" '.kind == $kind' >/dev/null \
   || { echo "Target is not of kind $TARGET_KIND"; exit 1; }
 
