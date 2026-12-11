@@ -12,9 +12,10 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   `projects/<slug>/<env>/resources.yaml` and `projects/<slug>/<env>/resources/<name>.yaml` only by the `write` step of the `resource-sync` workflow. Never edit, add or
   rename these files by hand; change the app's `application.yaml` or its resources in Agent Runway instead.
 - `charts/app`, `charts/delivery` and `charts/ci` change through reviewed pull requests.
-- The Argo CD AppProjects, the `app-delivery` Application and the `projects` ApplicationSet live in `argocd-env-apps`
-  (`charts/agent-runway`, `env/`). Change them there. No repository lists the environments: Agent Runway owns them,
-  and every `projects/<slug>/<env>` directory it writes is one.
+- The Argo CD AppProjects `projects`, `delivery` and `ci` live in `argocd-env-addons` (`charts/argo-cd`). The
+  `app-delivery` Application and the `projects` ApplicationSet live in `argocd-env-apps` (`charts/agent-runway`, `env/`).
+  Change them there. No repository lists the environments: Agent Runway owns them, and every `projects/<slug>/<env>`
+  directory it writes is one.
 
 ## Invariants
 

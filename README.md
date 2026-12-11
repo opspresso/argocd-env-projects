@@ -17,10 +17,10 @@ Agent Runway가 배포하는 앱의 GitOps 저장소입니다. Studio Agent가 A
 | `charts/ci/` | agent* 저장소 CI(namespace `agent-ci`, Docker 검사는 `agent-ci-docker`, agent-forge Kubernetes 검사는 `agent-ci-forge`). GitHub webhook을 받는 Argo Events EventBus·EventSource·Sensor, webhook 경로만 여는 HTTPRoute, 저장소별 verify WorkflowTemplate, 단계별 ServiceAccount·RBAC·NetworkPolicy·ResourceQuota·LimitRange, Sandbox Pod admission policy. [charts/ci/README.md](charts/ci/README.md) 참고 | 운영자(PR) |
 | `scripts/test.sh` | 세 chart를 Argo CD와 같은 parameter로 렌더링하고 계약을 검사한다 | |
 
-Argo CD 객체는 [argocd-env-addons](https://github.com/opspresso/argocd-env-addons)의 `charts/argo-cd`가 선언합니다.
+AppProject는 [argocd-env-addons](https://github.com/opspresso/argocd-env-addons)의 `charts/argo-cd`가, Application `app-delivery`와 ApplicationSet `projects`는 [argocd-env-apps](https://github.com/opspresso/argocd-env-apps)의 `charts/agent-runway`가 선언합니다.
 
 - AppProject `projects`: `app-*` namespace(단, `app-delivery` 제외)에 `charts/app`이 만드는 종류와 플랫폼 kro 인스턴스 종류만 허용합니다.
-- AppProject `delivery`: `app-delivery` namespace(CronWorkflow 포함)와 `delivery-verify` ClusterRole만 허용합니다.
+- AppProject `delivery`: `app-delivery` namespace(CronWorkflow 포함), `delivery-verify` ClusterRole, admission policy `app-delivery-arguments`·`app-delivery-task-results`와 그 binding만 허용합니다.
 - Application `app-delivery`: `charts/delivery`를 동기화합니다.
 - AppProject `ci`와 ApplicationSet `agent-ci`(argocd-env-addons `addons/eks/agent-ci.yaml`): `charts/ci`를 namespace `agent-ci`에 동기화합니다. chart가 namespace `agent-ci-docker`와 `agent-ci-forge`를 직접 만듭니다([charts/ci/README.md](charts/ci/README.md#등록)).
 - ApplicationSet `projects`: `projects/<slug>/<env>` 디렉터리마다 Application `app-<slug>-<env>`를 만듭니다.
