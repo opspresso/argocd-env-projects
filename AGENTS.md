@@ -153,6 +153,14 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   (role `agent-release-secrets`, Secrets Manager `/agent-release/checkout-agent-forge` only), never through ClusterSecretStore `secrets-manager`, and no other
   namespace names that store or those paths. `scripts/ci_contract.py` checks these rules, and `scripts/test.sh` runs the gate script
   against `tests/ci/verify-workflows.json` with a kubectl stub.
+- Commit status `argo/verify` renders with the release when `githubApp.id` and `githubApp.installationId` are set. EventSource
+  `ci-workflows` (`ci-watch`: get, list and watch Workflows in the verify namespaces) and Sensor `ci-status` (`ci-status-sensor`: create
+  Workflows in the release namespace) run in `agent-ci`; every Role in `agent-ci` grants Argo resources only. The Sensor starts Workflow
+  `ci-status` when a verify Workflow is created or its phase changes, and passes only its namespace, name and `sha`, each through an
+  anchored filter. Workflow `ci-status` (account `ci-status`) holds mutex `ci-status-<sha>`. Its `read` container (token from `kube-api`)
+  checks the repository, the namespace, `workflowTemplateRef`, the `sha` argument and the exact `ci.opspresso.com/` labels, and takes the
+  newest verify Workflow of the commit. Its `post` container alone mounts the App key (`secretReaders` of policy `agent-release-pods`) and
+  posts with a one-repository `statuses: write` token that it revokes at the end. `scripts/test.sh` runs both containers with stubs.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

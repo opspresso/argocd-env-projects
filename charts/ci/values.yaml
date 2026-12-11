@@ -72,6 +72,15 @@ release:
   # Secrets Manager secret of the private key of a read-only deploy key of opspresso/agent-forge, used by this
   # namespace only.
   checkoutKeyKey: /agent-release/checkout-agent-forge
+# The GitHub App of agent* CI. Its private key is in Secrets Manager under the release prefix, and only Workflow
+# ci-status in the release namespace mounts it. Commit status argo/verify (files/ci-status.yaml) renders with the
+# release when both IDs are set.
+githubApp:
+  id: ""
+  installationId: ""
+  privateKeyKey: /agent-release/github-app-key
+  # The Argo Workflows UI (https://workflows.<host>): the link of each commit status. Empty: no link.
+  workflowsUrl: ""
 # The cluster DNS Service IP (kube-dns). EKS Auto Mode answers DNS there instead of from kube-system Pods.
 dns:
   cidrs: [172.20.0.10/32]

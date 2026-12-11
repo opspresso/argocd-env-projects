@@ -22,7 +22,7 @@ metadata:
 spec:
   eventBusName: default
   template:
-    {{- include "ci.sensorTemplate" $ | nindent 4 }}
+    {{- include "ci.sensorTemplate" "ci-sensor" | nindent 4 }}
   dependencies:
     # pull_request opened, synchronize or reopened: verify the head commit of the pull request. The base commit is the
     # tip of the base branch; the changes step compares the head with their merge base.

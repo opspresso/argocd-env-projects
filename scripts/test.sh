@@ -614,7 +614,8 @@ fails "a manifest that is not YAML is refused" "" check <<<"kind: [unclosed"
 ci_set=(--namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}'
   --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
   --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-forge
-  --set release.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-secrets)
+  --set release.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-secrets
+  --set githubApp.id=123456 --set githubApp.installationId=7654321 --set githubApp.workflowsUrl=https://workflows.example.dev)
 ci=$(helm template ci charts/ci "${ci_set[@]}")
 fails "the CI webhook host is required" "hooks.host is required" \
   helm template ci charts/ci "${ci_set[@]}" --set hooks.host=
@@ -645,6 +646,8 @@ refuse "nothing of the release renders in mode off" 'agent-release' "$(without_s
 expect "the SecretStore pin renders before the registry, since the role outlives the release" \
   '^  name: agent-release-secret-stores$' "$no_registry"
 expect "the SecretStore pin renders in mode off" '^  name: agent-release-secret-stores$' "$mode_off"
+refuse "commit status renders only with both App IDs" 'ci-status|release-github-app' \
+  "$(helm template ci charts/ci "${ci_set[@]}" --set githubApp.installationId=)"
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
 expect "the webhook secret comes from Secrets Manager" 'key: "/k8s/common/agent-ci-github-webhook-secret"' "$ci"
@@ -680,6 +683,20 @@ contract_refuses "a task result policy that admits braces" "refuses double brace
   "$(sed "s/!s.contains('{{') \&\& !s.contains('}}')/true/" <<<"$ci")"
 contract_refuses "a task result policy that misses patches" "every create and update of a task result" \
   "$(sed '/resources: \[workflowtaskresults\]/{n;s/\[CREATE, UPDATE\]/[CREATE]/;}' <<<"$ci")"
+contract_refuses "a status Sensor that runs as ci-sensor" "the Sensor runs as ci-status-sensor" \
+  "$(sed 's/serviceAccountName: ci-status-sensor/serviceAccountName: ci-sensor/' <<<"$ci")"
+contract_refuses "a status dependency without its commit filter" "with a full commit SHA" \
+  "$(awk '!done && /path: "body.spec.arguments.parameters.#/ {done = 1; next} 1' <<<"$ci")"
+contract_refuses "a status Sensor that misses the first phase" "with a full commit SHA" \
+  "$(sed 's/path: .\[oldBody.status.phase,!"none"\].0./path: oldBody.status.phase/' <<<"$ci")"
+contract_refuses "a status EventSource that replays old Workflows" "watches the verify Workflows only" \
+  "$(sed 's/afterStart: true/afterStart: false/' <<<"$ci")"
+contract_refuses "the App key for the build too" "the one ServiceAccount that needs it" \
+  "$(sed "s/'release-github-app': \['ci-status'\]/'release-github-app': ['ci-status', 'ci-release-build']/" <<<"$ci")"
+contract_refuses "a watch Role that reads Pods" "ci-watch: get, list, watch on Workflows" \
+  "$(sed '/^  name: ci-watch$/,/^---/s/resources: \[workflows\]/resources: [workflows, pods]/' <<<"$ci")"
+contract_refuses "a Role in agent-ci outside the Argo API" "no Pod here reaches another Pod's token" \
+  "$(sed '/^  name: ci-watch$/,/^---/s/apiGroups: \[argoproj.io\]/apiGroups: [""]/' <<<"$ci")"
 # $ci with each WorkflowTemplate step t for which the Python expression $1 holds changed by the statements in $2.
 # d is the step's WorkflowTemplate and steps lists the step's containers. JSON copies share nothing, so a change reaches no YAML alias of another step.
 change_steps() {
@@ -693,6 +710,10 @@ for d in (d for d in docs if d["kind"] == "WorkflowTemplate"):
             exec(sys.argv[2])
 print(yaml.safe_dump_all(docs, sort_keys=False))' "$1" "$2" <<<"$ci"
 }
+contract_refuses "the API token in the container with the App key" "the App key reaches the post container only" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"].append(dict(t["initContainers"][0]["volumeMounts"][1]))')"
+contract_refuses "a status run without its commit mutex" "one Workflow per commit at a time" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 'd["spec"].pop("synchronization")')"
 kube='t.get("serviceAccountName") == "ci-forge-kube"'
 # The chart before the token volume: automountServiceAccountToken: true, which Argo leaves out of the Pod.
 automount_only=$(change_steps "$kube" '
@@ -850,6 +871,147 @@ GATE_HINT=$release_commit gate_refuses "a tag moved since the push event" "not $
   "$release_commit agent-forge-verify-xpx6j"
 rm -rf "$gate_dir"
 
+# Workflow ci-status. The read container with a kubectl stub that prints $WORKFLOWS (verify Workflows made from the
+# fixture), and the post container against a local GitHub stub. Pod paths move into a temporary directory.
+status_dir=$(mktemp -d)
+mkdir -p "$status_dir/bin"
+cat > "$status_dir/bin/kubectl" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *--selector=*) cat "$WORKFLOWS" ;;
+  *) jq --arg name "$4" '.items[] | select(.metadata.name == $name)' "$WORKFLOWS" ;;
+esac
+STUB
+chmod +x "$status_dir/bin/kubectl"
+status_read=$(yq '.spec.templates[0].initContainers[0].args[0]' charts/ci/files/ci-status.yaml)
+status_post=$(yq '.spec.templates[0].container.args[0]' charts/ci/files/ci-status.yaml)
+SHA_A=1111111111111111111111111111111111111111
+# verify <name> <created> <phase> [jq change]: a verify Workflow of $SHA_A in agent-ci-docker, made from the fixture.
+verify() {
+  jq --arg name "$1" --arg created "$2" --arg phase "$3" --arg sha "$SHA_A" '.items[0]
+    | .metadata.name = $name | .metadata.namespace = "agent-ci-docker" | .metadata.creationTimestamp = $created
+    | .metadata.labels["ci.opspresso.com/sha"] = $sha | .status.phase = $phase
+    | .spec.workflowTemplateRef = {name: "agent-forge-verify"}
+    | .spec.arguments.parameters = [{name: "repo", value: "opspresso/agent-forge"}, {name: "sha", value: $sha}]
+    | '"${4:-.}" tests/ci/verify-workflows.json
+}
+# status_read <event Workflow> <verify Workflow JSON> ...: runs the read container, prints the status it decided.
+status_read() {
+  local name=$1 run="$status_dir/read"; shift
+  rm -rf "$run"; mkdir -p "$run/work" "$run/tmp"
+  printf '%s\n' "$@" | jq -s '{items: .}' > "$run/workflows.json"
+  sed -e 's|/work/|@run@/work/|g; s|/tmp/|@run@/tmp/|g' -e "s|@run@|$run|g" <<<"$status_read" > "$run/read.sh"
+  (PATH="$status_dir/bin:$PATH" WORKFLOWS="$run/workflows.json" NAMESPACE=agent-ci-docker NAME=$name SHA=$SHA_A \
+    REPOSITORIES="opspresso/agent-plugins=agent-ci opspresso/agent-forge=agent-ci-docker" WORKFLOWS_URL=https://workflows.example.dev \
+    bash -euo pipefail "$run/read.sh" > "$run/log" 2>&1) && jq -c '[.state, .description, .target_url]' "$run/work/status.json"
+}
+status_expect() { local name=$1 want=$2; shift 2; local got; got=$(status_read "$@") || true
+  if [ "$got" = "$want" ]; then pass "$name"; else fail "$name ($got $(cat "$status_dir/read/log"))"; fi; }
+status_refuses() { local name=$1; shift; if status_read "$@" > /dev/null || ! grep -q "is not a verify Workflow" "$status_dir/read/log"; then
+  fail "ci-status refuses $name ($(cat "$status_dir/read/log"))"; else pass "ci-status refuses $name"; fi; }
+older=$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed)
+newer=$(verify agent-forge-verify-b 2026-01-01T00:05:00Z Running)
+status_expect "ci-status reports the newest verify Workflow of the commit, not the one of the event" \
+  '["pending","Argo verify Running","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-b"]' \
+  agent-forge-verify-a "$older" "$newer"
+status_expect "ci-status reports a passed verify Workflow as success" \
+  '["success","Argo verify Succeeded","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded)"
+status_expect "ci-status reports a failed verify Workflow as failure" \
+  '["failure","Argo verify Failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$older"
+status_expect "ci-status reports a new verify Workflow as pending" \
+  '["pending","Argo verify Pending","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z "" 'del(.status.phase)')"
+status_refuses "a Workflow with a label its template does not set" agent-forge-verify-a \
+  "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded '.metadata.labels["ci.opspresso.com/repo"] = "agent-plugins"')"
+status_refuses "a Workflow made from another template" agent-forge-verify-a \
+  "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded '.spec.workflowTemplateRef = {name: "agent-forge-release"}')"
+status_refuses "a Workflow of another commit" agent-forge-verify-a \
+  "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded '.spec.arguments.parameters[1].value = "2222222222222222222222222222222222222222"')"
+status_refuses "a Workflow of a repository that runs in another namespace" agent-forge-verify-a \
+  "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded '.spec.arguments.parameters[0].value = "opspresso/agent-plugins"
+    | .metadata.labels["ci.opspresso.com/repo"] = "agent-plugins" | .spec.workflowTemplateRef.name = "agent-plugins-verify"')"
+# The GitHub stub: it records each request and returns a token, then the status code in $STATUS_CODE for the status.
+cat > "$status_dir/github.py" <<'STUB'
+import http.server, json, os, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def respond(self, code, body=None):
+        self.send_response(code)
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(json.dumps(body).encode())
+
+    def record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        entry = {"method": self.command, "path": self.path, "authorization": self.headers["Authorization"],
+                 "body": json.loads(self.rfile.read(length)) if length else None}
+        with open(os.environ["REQUESTS"], "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def do_POST(self):
+        self.record()
+        if self.path.endswith("/access_tokens"):
+            self.respond(201, {"token": "ghs_stubtoken"})
+        else:
+            code = int(os.environ["STATUS_CODE"])
+            self.respond(code, {"message": "stub"} if code >= 400 else {})
+
+    def do_DELETE(self):
+        self.record()
+        self.respond(204)
+
+    def log_message(self, *args):
+        pass
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+STUB
+openssl genrsa -out "$status_dir/key" 2048 2>/dev/null
+openssl rsa -in "$status_dir/key" -pubout -out "$status_dir/key.pub" 2>/dev/null
+# status_post <status code of the status request>: runs the post container, leaves the requests in $status_dir/requests.
+status_post() {
+  local port pid code
+  rm -f "$status_dir/requests" "$status_dir/out" "$status_dir/port"
+  REQUESTS="$status_dir/requests" STATUS_CODE=$1 python3 -I "$status_dir/github.py" > "$status_dir/port" & pid=$!
+  until [ -s "$status_dir/port" ]; do sleep 0.1; done
+  port=$(cat "$status_dir/port")
+  printf '{"repository":"opspresso/agent-forge","sha":"%s","state":"success","description":"Argo verify Succeeded","target_url":"https://w/x"}' \
+    "$SHA_A" > "$status_dir/status.json"
+  sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|; s|/work/status.json|$status_dir/status.json|" \
+    <<<"$status_post" > "$status_dir/post.py"
+  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I "$status_dir/post.py" > "$status_dir/out" 2>&1; code=$?
+  kill "$pid"; wait "$pid" 2>/dev/null || true
+  return $code
+}
+if status_post 201; then
+  jwt=$(jq -rs '.[0].authorization | ltrimstr("Bearer ")' "$status_dir/requests")
+  printf '%s' "${jwt%.*}" > "$status_dir/signed"
+  printf '%s' "${jwt##*.}" | tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | openssl base64 -d -A > "$status_dir/signature"
+  claims=$(printf '%s' "$jwt" | cut -d. -f2 | tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | openssl base64 -d -A)
+  if openssl dgst -sha256 -verify "$status_dir/key.pub" -signature "$status_dir/signature" "$status_dir/signed" > /dev/null \
+    && jq -e '.iss == "123456" and .exp - .iat <= 600' <<<"$claims" > /dev/null; then
+    pass "ci-status signs a short App JWT with the App key"; else fail "ci-status signs a short App JWT with the App key"; fi
+  expect "ci-status asks for a token of the one repository with statuses: write only" \
+    '^\["POST","/app/installations/7654321/access_tokens",\{"repositories":\["agent-forge"\],"permissions":\{"statuses":"write"\}\}\]$' \
+    "$(jq -cs '.[0] | [.method, .path, .body]' "$status_dir/requests")"
+  expect "ci-status posts argo/verify on the commit with that token" \
+    "^\[\"POST\",\"/repos/opspresso/agent-forge/statuses/$SHA_A\",\"Bearer ghs_stubtoken\",\{\"state\":\"success\",\"context\":\"argo/verify\",\"description\":\"Argo verify Succeeded\",\"target_url\":\"https://w/x\"\}\]$" \
+    "$(jq -cs '.[1] | [.method, .path, .authorization, .body]' "$status_dir/requests")"
+  expect "ci-status revokes the token" '^\["DELETE","/installation/token","Bearer ghs_stubtoken"\]$' \
+    "$(jq -cs '.[2] | [.method, .path, .authorization]' "$status_dir/requests")"
+  refuse "ci-status prints no token" 'ghs_stubtoken|eyJ' "$(cat "$status_dir/out")"
+else
+  fail "ci-status posts a status ($(cat "$status_dir/out"))"
+fi
+if status_post 422; then fail "ci-status fails when GitHub refuses the status"; else
+  expect "ci-status revokes the token when GitHub refuses the status" '^\["POST","POST","DELETE"\]$' \
+    "$(jq -cs 'map(.method)' "$status_dir/requests")"
+fi
+rm -rf "$status_dir"
+
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
 # inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
 # directory.
@@ -911,7 +1073,7 @@ if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.
   if argo lint --offline charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml >/dev/null; then
     pass "argo lint accepts the WorkflowTemplates"; else fail "argo lint accepts the WorkflowTemplates"; fi
-  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml >/dev/null; then
+  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml charts/ci/files/ci-status.yaml >/dev/null; then
     pass "argo lint accepts the CI WorkflowTemplates"; else fail "argo lint accepts the CI WorkflowTemplates"; fi
 else
   echo "skip argo lint (argo CLI not installed)"

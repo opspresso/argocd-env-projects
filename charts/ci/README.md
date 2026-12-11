@@ -280,6 +280,41 @@ kubectl -n agent-ci-docker get workflows \
 다만 `templateReferencing: Strict`도 Workflow의 `spec.workflowMetadata`는 바꿀 수 있게 하므로, 이 label을 믿을 수 있는 근거는 권한입니다.
 `agent-ci`와 `agent-ci-docker`에서 Workflow를 만드는 ServiceAccount는 `ci-sensor`뿐이고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
 
+### commit status `argo/verify`
+
+GitHub App의 ID 두 개(`githubApp.id`, `githubApp.installationId`)가 있으면 verify 결과를 PR의 commit status `argo/verify`로 보고합니다.
+릴리즈가 렌더링될 때만 동작합니다. App 개인 키가 `agent-release`에만 있기 때문입니다.
+
+| 단계 | 위치 | 하는 일 | 권한 |
+| --- | --- | --- | --- |
+| EventSource `ci-workflows` | `agent-ci` | `agent-ci`·`agent-ci-docker`의 Workflow 생성과 변경을 받습니다. | `ci-watch`: 두 namespace의 workflows get·list·watch |
+| Sensor `ci-status` | `agent-ci` | verify Workflow가 생성되거나 phase가 바뀌면 Workflow `ci-status`를 만듭니다. | `ci-status-sensor`: `agent-release`의 workflows create |
+| Workflow `ci-status` | `agent-release` | verify Workflow를 다시 읽고 commit status를 게시합니다. | `ci-status`: 두 namespace의 workflows get·list, App 개인 키 |
+
+- Sensor는 이벤트의 namespace, Workflow 이름, `sha` argument만 넘깁니다. 각 값은 `{`·`}`가 들어갈 수 없는 고정 패턴의 filter를 통과해야 합니다.
+- `read` init container가 다음을 확인하고 게시할 상태를 정합니다. 하나라도 맞지 않으면 아무것도 게시하지 않고 실패합니다.
+  1. Workflow의 `repo` argument가 이 chart의 저장소이고, Workflow가 그 저장소의 namespace에 있습니다.
+  2. `spec.workflowTemplateRef`가 정확히 `{name: <저장소>-verify}`입니다.
+  3. `sha` argument가 Sensor가 넘긴 commit과 같습니다.
+  4. `ci.opspresso.com/` label이 template이 붙이는 `repo`·`pipeline: verify`·`sha` 세 개와 정확히 같습니다.
+- 같은 commit의 verify Workflow 중 가장 나중에 만든 Workflow의 현재 phase를 게시합니다. `Succeeded`는 `success`, `Failed`는 `failure`,
+  `Error`는 `error`, 나머지는 `pending`입니다. 이전 실행의 결과가 새 실행의 결과를 덮어쓰지 않습니다.
+- Workflow `ci-status`는 commit마다 mutex `ci-status-<sha>`를 잡습니다. 같은 commit의 상태는 이벤트 순서대로 하나씩 게시합니다.
+- `post` container만 App 개인 키(`release-github-app`)를 mount하고, `read` container만 Kubernetes token(`kube-api`)을 mount합니다.
+  `post`는 App JWT(5분)로 그 저장소 하나에 `statuses: write`만 가진 installation token을 받고, 게시한 뒤 실패해도 token을 폐기합니다.
+  key와 token은 명령줄 인자와 로그에 나오지 않습니다.
+- 세 Pod 모두 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
+  admission policy `agent-release-pods`는 App 개인 키를 `ci-status`에만 허용합니다.
+
+**한계:** EventSource는 시작한 뒤의 이벤트만 받습니다(`afterStart: true`). EventSource Pod가 다시 시작하는 동안 verify Workflow가 끝나면
+그 commit의 상태가 `pending`으로 남습니다. 이때는 verify Workflow를 다시 실행하거나 다음 명령으로 상태를 다시 게시합니다.
+EventSource가 시작할 때 남아 있는 verify Workflow를 모두 다시 보내지 않게 하려는 선택입니다. verify Workflow는 7~14일 남으므로 수백 개가 됩니다.
+
+```bash
+argo submit -n agent-release --from workflowtemplate/ci-status \
+  -p namespace=<verify namespace> -p name=<verify Workflow> -p sha=<commit>
+```
+
 ## 저장소 연결
 
 저장소마다 다음이 필요합니다. 이 저장소의 PR은 chart만 바꿉니다. webhook과 deploy key, Secrets Manager 값은 관리자가 따로 만듭니다.
@@ -326,6 +361,7 @@ argocd-env-addons가 이 chart를 배포합니다.
   `apiServer.cidrs`, `scratchRegistry`는 argocd-env-addons `env/eks-demo.yaml`에서 `helm.valuesObject`로 받습니다.
   namespace `agent-ci`는 `CreateNamespace=true`로 만들고, label `pod-security.kubernetes.io/enforce: baseline`은 `managedNamespaceMetadata`가 붙입니다.
   릴리즈 값 `release.registry`, `release.secretsRoleArn`도 같은 방법으로 받습니다([릴리즈](#릴리즈)).
+  commit status 값 `githubApp.id`, `githubApp.installationId`, `githubApp.workflowsUrl`도 같은 방법으로 받습니다([commit status](#commit-status-argoverify)).
 - namespace `agent-ci-docker`, `agent-ci-forge`, `agent-release`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
   Argo CD가 지우지 않습니다.
 - AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`·`agent-release`와 ValidatingAdmissionPolicy·

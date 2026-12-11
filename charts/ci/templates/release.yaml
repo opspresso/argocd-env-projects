@@ -302,7 +302,7 @@ spec:
       expression: "'ci-release.service-account-token'"
     # The Secrets of this namespace and the ServiceAccounts that may mount them.
     - name: secretReaders
-      expression: "{'release-checkout-agent-forge': ['ci-release-gate']}"
+      expression: "{'release-checkout-agent-forge': ['ci-release-gate']{{ if include "ci.status" . }}, 'release-github-app': ['ci-status']{{ end }}}"
     - name: credentialFree
       expression: >-
         has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-build'
@@ -427,7 +427,7 @@ metadata:
 spec:
   eventBusName: default
   template:
-    {{- include "ci.sensorTemplate" . | nindent 4 }}
+    {{- include "ci.sensorTemplate" "ci-sensor" | nindent 4 }}
   dependencies:
     - name: releaseTag
       eventSourceName: github
