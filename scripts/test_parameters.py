@@ -145,7 +145,8 @@ class AppDeployRender(unittest.TestCase):
     def render(self, env):
         script = step("app-deploy", "deploy", init="render")
         with tempfile.TemporaryDirectory() as work:
-            script = script.replace("/etc/delivery-scripts/", f"{FILES}/").replace("/work/", f"{work}/")
+            # /work/ first: the checkout path can hold /work/ (GitHub Actions: /home/runner/work/...).
+            script = script.replace("/work/", f"{work}/").replace("/etc/delivery-scripts/", f"{FILES}/")
             result = subprocess.run(["sh", "-euc", script], env={"PATH": os.environ["PATH"], "HOME": "/tmp", **env}, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             return Path(work, "app.yaml").read_text()
