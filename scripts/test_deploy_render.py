@@ -28,13 +28,18 @@ def declaration(**environment):
 
 
 class Render(unittest.TestCase):
-    def render(self, application):
+    def render(self, application, render_jq=None):
+        """Runs the render init container. render_jq replaces render.jq with a program that returns other values."""
         template = yaml.safe_load((FILES / "app-deploy.yaml").read_text())
         step = next(item for item in template["spec"]["templates"] if item["name"] == "deploy")
         script = next(container for container in step["initContainers"] if container["name"] == "render")["args"][0]
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as scripts:
+            if render_jq is None:
+                scripts = str(FILES)
+            else:
+                Path(scripts, "render.jq").write_text(render_jq)
             # /work/ first: the checkout path can hold /work/ (GitHub Actions: /home/runner/work/...).
-            script = script.replace("/work/", f"{work}/").replace("/etc/delivery-scripts/", f"{FILES}/")
+            script = script.replace("/work/", f"{work}/").replace("/etc/delivery-scripts/", f"{scripts}/")
             result = subprocess.run(["sh", "-euc", script], env={"PATH": os.environ["PATH"], **ENV, "APPLICATION": application},
                                     capture_output=True, text=True, timeout=30)
             path = Path(work, "app.yaml")
@@ -50,6 +55,26 @@ class Render(unittest.TestCase):
         result, written = self.render("{not json")
         self.assertNotEqual(result.returncode, 0)
         self.assertIsNone(written)
+
+    def test_values_without_a_workload_fail_the_step_and_write_no_app_yaml(self):
+        # commit.sh would commit each of these: the file has a line that is not a comment.
+        image = json.dumps(ENV["IMAGE"])
+        cases = {"empty object": "{}", "null": "null", "a list": "[]",
+                 "disabled controller": '{app: {controller: {enabled: false}, image: {reference: %s}}}' % image,
+                 "controller enabled as text": '{app: {controller: {enabled: "true"}, image: {reference: %s}}}' % image,
+                 "no image": "{app: {controller: {enabled: true}}}",
+                 "empty image reference": '{app: {controller: {enabled: true}, image: {reference: ""}}}'}
+        for name, program in cases.items():
+            with self.subTest(name):
+                result, written = self.render(declaration(), render_jq=program)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("declares no workload", result.stdout)
+                self.assertIsNone(written, "the deploy container finds no app.yaml to commit")
+
+    def test_the_check_admits_a_workload_from_the_stand_in_render(self):
+        result, written = self.render(declaration(), render_jq='{app: {controller: {enabled: true}, image: {reference: %s}}}' % json.dumps(ENV["IMAGE"]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(yaml.safe_load(written)["app"]["image"]["reference"], ENV["IMAGE"])
 
     def test_a_valid_declaration_writes_the_workload_after_the_header(self):
         result, written = self.render(declaration(architecture="arm64"))
