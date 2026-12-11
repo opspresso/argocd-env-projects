@@ -30,8 +30,9 @@ deploy key는 이름이 `checkout`으로 시작하는 init container만 mount합
 step 출력도 controller가 다시 평가합니다. Argo는 task 출력(예: `tasks.publish.outputs.parameters.image`)을 다음 step의 입력에 넣을 때
 그 값 안의 `{{...}}`를 다시 치환합니다. 출력은 각 namespace의 executor token(`ci-verify`)이 WorkflowTaskResult로 씁니다. 이 token은
 만료되지 않고 노드 root로 읽을 수 있으므로, admission policy `agent-ci-task-results`가 `agent-ci`·`agent-ci-docker`에서 parameter의
-이름·값·default·globalName과 `outputs.result`·`exitCode`에 `{{`나 `}}`가 있는 task result의 생성과 수정을 거부합니다(`failurePolicy: Fail`).
-정상 출력에는 중괄호가 없습니다. `publish`는 image digest를 쓰고, `outputs.result`를 읽는 template이 없어 Argo가 step의 stdout을 모으지 않습니다.
+이름·값·default·globalName과 `outputs.result`·`exitCode`에 `{{`나 `}}`가 있거나 output artifact가 있는 task result의 생성과 수정을 거부합니다
+(`failurePolicy: Fail`). 정상 출력에는 둘 다 없습니다. `publish`는 image digest를 쓰고, `outputs.result`를 읽는 template이 없어 Argo가 step의
+stdout을 모으지 않으며, output artifact를 선언한 template이 없습니다(controller에 artifact 저장소와 로그 보관 설정이 없습니다).
 
 ## agent-plugins-verify
 
@@ -108,10 +109,10 @@ taint만 허용하므로 `ci-docker`·`gha-runners`·Agent Forge Sandbox pool에
 
 ### PR의 Kubernetes 검사
 
-`publish`와 `kubernetes`는 main push에서 항상 실행합니다. PR에서는 `kubernetesCheck.onPullRequest`가 `true`일 때만 실행합니다.
+`publish`와 `kubernetes`는 main push에서 항상 실행합니다. PR에서는 `kubernetesCheck.onPullRequest`가 `true`일 때만 실행합니다(지금 `true`).
 이 값은 ConfigMap `ci-settings`의 `kubernetes-on-pull-request`로 WorkflowTemplate에 전달됩니다. `false`이면 PR Workflow에서 두 step은 `Skipped`입니다.
 
-`onPullRequest`는 다음이 모두 운영 중인지 확인한 뒤에만 켭니다.
+`onPullRequest`는 다음이 모두 운영 중인지 확인한 뒤에만 켭니다. 2026-12-11에 eks-demo에서 확인하고 켰습니다.
 
 - admission policy `agent-ci-forge-sandboxes`와 그 binding
 - NodePool `ci-sandboxes`와 `ci-docker`(terraform-env-opsp `demo/7-eks-shared`)

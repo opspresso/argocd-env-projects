@@ -205,11 +205,12 @@ if task_results:
           [(r["apiGroups"], r["resources"], r["operations"]) for r in policy["spec"]["matchConstraints"]["resourceRules"]]
           == [(["argoproj.io"], ["workflowtaskresults"], ["CREATE", "UPDATE"])])
     expressions = [" ".join(v["expression"].split()) for v in policy["spec"]["validations"]]
-    check("the task result policy refuses double braces in parameters, the output and the exit code", expressions == [
+    check("the task result policy refuses double braces in parameters, the output and the exit code, and artifacts", expressions == [
         "!has(object.outputs) || !has(object.outputs.parameters) || object.outputs.parameters.all(p, [p.name, has(p.value) ? "
         "p.value : '', has(p.default) ? p.default : '', has(p.globalName) ? p.globalName : ''] .all(s, " + BRACE_FREE + "))",
         "!has(object.outputs) || [has(object.outputs.result) ? object.outputs.result : '', has(object.outputs.exitCode) ? "
         "object.outputs.exitCode : ''] .all(s, " + BRACE_FREE + ")",
+        "!has(object.outputs) || !has(object.outputs.artifacts) || size(object.outputs.artifacts) == 0",
     ])
 for (_, name), template in templates.items():
     check(f"{name}: no template reads outputs.result, so Argo captures no step output", "outputs.result" not in json.dumps(template))
