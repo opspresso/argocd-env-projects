@@ -627,6 +627,8 @@ fails "a repository without a verify WorkflowTemplate is refused" "files/other-v
   --set 'repositories[0].owner=opspresso' --set 'repositories[0].name=other' --set 'repositories[0].checkoutKeyKey=/k8s/x'
 fails "the release needs its secrets role" "release.secretsRoleArn is required" \
   helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=
+fails "the release secrets role is the one the store policy pins" "must name role agent-release-secrets" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=arn:aws:iam::123456789012:role/other
 fails "the release publishes to the ECR repository agent-forge only" "release.registry must be" \
   helm template ci charts/ci "${ci_set[@]}" --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
 fails "the release has no publish mode yet" "release.mode must be off or dry" \
@@ -767,8 +769,10 @@ contract_refuses "a release Workflow policy that admits an entrypoint" "a Workfl
   "$(sed "s/request.operation == 'CREATE' ? \['workflowTemplateRef', 'arguments'\]/request.operation == 'CREATE' ? ['workflowTemplateRef', 'arguments', 'entrypoint']/" <<<"$ci")"
 contract_refuses "a release Workflow policy that only warns" "agent-release-workflows: exists with the release, denies" \
   "$(sed '/^  policyName: agent-release-workflows$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
-contract_refuses "a SecretStore policy that misses additional roles" "finds the role as role, additional role" \
+contract_refuses "a SecretStore policy that misses additional roles" "finds the role in every AWS role field" \
   "$(sed 's/+ (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : \[\])//' <<<"$ci")"
+contract_refuses "a SecretStore policy that misses the ClusterGenerator role" "finds the role in every AWS role field" \
+  "$(sed '/stsSessionTokenSpec.role)$/,+1d' <<<"$ci")"
 contract_refuses "a SecretStore policy that admits a ClusterSecretStore" "admits the role only in a SecretStore" \
   "$(sed "s/&& request.kind.kind == 'SecretStore'//" <<<"$ci")"
 

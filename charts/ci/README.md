@@ -228,8 +228,15 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
   ClusterSecretStore `secrets-manager`는 이 namespace를 허용하지 않습니다. 이 경로는 그 store의 `/k8s/*` 밖에 있습니다.
 - **trust의 한계:** 역할 `agent-release-secrets`의 trust는 External Secrets controller의 역할(`pod-role--external-secrets`)입니다. 그래서 trust는 SecretStore를 구분하지 못합니다.
   controller가 처리하는 어느 namespace의 SecretStore든 이 역할을 지정할 수 있습니다.
-  - SecretStore·ClusterSecretStore를 만들 수 있는 주체는 여럿입니다. Argo CD의 다른 AppProject(`apps`, `addons`, `default`는 모든 namespace·종류, `projects`는 `app-*`의 namespaced 종류), applications를 만들고 sync할 수 있는 Argo CD local account `mcp`, cluster admin이 그렇습니다. 모두 이미 cluster-admin 수준이거나 이 chart를 바꿀 수 있는 주체입니다.
-  - admission policy `agent-release-secret-stores`가 이 역할을 지정하는 store를 `agent-release`의 SecretStore로만 허용합니다. ClusterSecretStore, 다른 namespace의 SecretStore, 이 역할을 지정하는 External Secrets generator는 거부합니다. role과 `additionalRoles`를 모두 봅니다.
+  - SecretStore·ClusterSecretStore를 만들 수 있는 주체는 AppProject `ci` 밖에도 있습니다(argocd-env-addons `charts/argo-cd`).
+    - AppProject `apps`·`addons`: 모든 namespace와 cluster 범위의 모든 종류
+    - AppProject `projects`: `app-*` namespace의 모든 namespaced 종류
+    - Argo CD local account `mcp`: 모든 project에서 application을 만들고 sync합니다.
+    - cluster admin
+  - admission policy `agent-release-secret-stores`는 위 주체 모두에 적용됩니다. controller가 이 역할을 assume하게 하는 객체를 `agent-release`의 SecretStore로만 허용합니다.
+    - 확인하는 필드는 External Secrets 2.15 CRD의 AWS 역할 필드 전부입니다: store의 `provider.aws.role`·`additionalRoles`, generator `ECRAuthorizationToken`·`STSSessionToken`의 `role`, `ClusterGenerator`의 같은 두 spec.
+    - ClusterSecretStore, 다른 namespace의 SecretStore, 이 역할을 쓰는 generator는 거부합니다.
+    - 역할 이름으로 비교합니다. `release.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
   - `scripts/ci_contract.py`도 이 chart가 SecretStore를 `agent-release`에만 두는지 검사합니다.
 - 이 namespace의 checkout key는 `agent-ci-docker`의 key와 다른 읽기 전용 deploy key입니다(`/agent-release/checkout-agent-forge`).
 

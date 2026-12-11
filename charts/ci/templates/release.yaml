@@ -6,6 +6,7 @@
 {{- if not (regexMatch "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/agent-forge$" $registry) }}{{ fail "release.registry must be the ECR repository agent-forge" }}{{ end }}
 {{- $region := index (splitList "." $registry) 3 }}
 {{- if not .Values.release.secretsRoleArn }}{{ fail "release.secretsRoleArn is required with release.registry" }}{{ end }}
+{{- if not (regexMatch "^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$" .Values.release.secretsRoleArn) }}{{ fail "release.secretsRoleArn must name role agent-release-secrets: policy agent-release-secret-stores pins that name" }}{{ end }}
 # The agent-forge release: Workflows of tagged main commits only (Sensor agent-forge-release), and the release
 # credentials. No pull request code runs here. The build step runs the tagged commit's Dockerfiles with a privileged
 # dind sidecar on NodePool ci-release and holds no credential; every other Pod keeps off the CI NodePools. Admission
@@ -406,9 +407,11 @@ spec:
 ---
 {{- /*
 Role agent-release-secrets trusts the External Secrets controller, which serves every SecretStore of the cluster, so
-the trust cannot tell stores apart. This policy admits a store that names the role (as its role or an additional role)
-only as a SecretStore of the release namespace: never as a ClusterSecretStore or a store of another namespace, and
-never in a generator. The match is wide: any role ARN, in any partition or path, whose name is agent-release-secrets.
+the trust cannot tell stores apart. This policy admits an object that makes the controller assume the role only as a
+SecretStore of the release namespace (provider aws, role or additionalRoles): never as a ClusterSecretStore, a store of
+another namespace, or a generator (ECRAuthorizationToken, STSSessionToken, or a ClusterGenerator of either). These are
+the AWS role fields of the External Secrets 2.15 CRDs. The match is wide: any role ARN, in any partition or path, whose
+name is agent-release-secrets; the chart fails when release.secretsRoleArn names another role.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -427,13 +430,21 @@ spec:
         resources: ["*"]
         operations: [CREATE, UPDATE]
   variables:
+    - name: spec
+      expression: "has(object.spec) ? object.spec : {}"
     - name: aws
-      expression: "has(object.spec.provider) && has(object.spec.provider.aws) ? object.spec.provider.aws : {}"
+      expression: "has(variables.spec.provider) && has(variables.spec.provider.aws) ? variables.spec.provider.aws : {}"
+    - name: generator
+      expression: "has(variables.spec.generator) ? variables.spec.generator : {}"
     - name: roles
       expression: >-
         (has(variables.aws.role) ? [variables.aws.role] : [])
         + (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : [])
-        + (has(object.spec.role) && type(object.spec.role) == string ? [object.spec.role] : [])
+        + (has(variables.spec.role) && type(variables.spec.role) == string ? [variables.spec.role] : [])
+        + (has(variables.generator.ecrAuthorizationTokenSpec) && has(variables.generator.ecrAuthorizationTokenSpec.role)
+        ? [variables.generator.ecrAuthorizationTokenSpec.role] : [])
+        + (has(variables.generator.stsSessionTokenSpec) && has(variables.generator.stsSessionTokenSpec.role)
+        ? [variables.generator.stsSessionTokenSpec.role] : [])
     - name: releaseRole
       expression: >-
         variables.roles.exists(r, r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$'))

@@ -146,7 +146,8 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   a Secret volume goes only to the account in `secretReaders`; and no Pod reads a Secret through env or a projected volume, is
   placed by `nodeName`, or gets an ephemeral container. Policy `agent-release-workflows` keeps each Workflow there to
   `workflowTemplateRef` (name only) and `arguments` (an update may add only `shutdown` or `suspend`). Policy
-  `agent-release-secret-stores` admits a store that names role `agent-release-secrets` only as a SecretStore of the release
+  `agent-release-secret-stores` admits a store or generator that names role `agent-release-secrets` (every AWS role field of the
+  External Secrets 2.15 CRDs) only as a SecretStore of the release
   namespace. AppProject `ci` must admit the three policies and their bindings by name. The namespace reads its credentials through its own SecretStore `agent-release`
   (role `agent-release-secrets`, Secrets Manager `/agent-release/checkout-agent-forge` only), never through ClusterSecretStore `secrets-manager`, and no other
   namespace names that store or those paths. `scripts/ci_contract.py` checks these rules, and `scripts/test.sh` runs the gate script

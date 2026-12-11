@@ -583,10 +583,20 @@ if stores_policy:
               {"apiGroups": ["generators.external-secrets.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE", "UPDATE"]}]}
           and not spec.get("matchConditions"))
     variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
-    check(f"{STORES_POLICY}: finds the role as role, additional role or generator role, by name in any partition or path",
-          variables.get("roles") == flat("""(has(variables.aws.role) ? [variables.aws.role] : [])
+    check(f"{STORES_POLICY}: reads a store or generator without a spec, and finds the role in every AWS role field of "
+          "External Secrets 2.15 (store role and additional roles, generator role, ClusterGenerator role), by name in any "
+          "partition or path",
+          variables.get("spec") == "has(object.spec) ? object.spec : {}"
+          and variables.get("aws") == flat("""has(variables.spec.provider) && has(variables.spec.provider.aws)
+            ? variables.spec.provider.aws : {}""")
+          and variables.get("generator") == "has(variables.spec.generator) ? variables.spec.generator : {}"
+          and variables.get("roles") == flat("""(has(variables.aws.role) ? [variables.aws.role] : [])
             + (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : [])
-            + (has(object.spec.role) && type(object.spec.role) == string ? [object.spec.role] : [])""")
+            + (has(variables.spec.role) && type(variables.spec.role) == string ? [variables.spec.role] : [])
+            + (has(variables.generator.ecrAuthorizationTokenSpec) && has(variables.generator.ecrAuthorizationTokenSpec.role)
+            ? [variables.generator.ecrAuthorizationTokenSpec.role] : [])
+            + (has(variables.generator.stsSessionTokenSpec) && has(variables.generator.stsSessionTokenSpec.role)
+            ? [variables.generator.stsSessionTokenSpec.role] : [])""")
           and variables.get("releaseRole") == flat(r"""variables.roles.exists(r,
             r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$'))"""))
     check(f"{STORES_POLICY}: admits the role only in a SecretStore of the release namespace",
