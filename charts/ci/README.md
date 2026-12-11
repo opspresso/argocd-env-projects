@@ -66,9 +66,9 @@ main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할
 
 ### 검사 token
 
-`kubernetes` step과 exit handler의 `cleanup` step은 ServiceAccount `ci-forge-kube`로 실행합니다. token은 volume `kube-token`에서 받습니다.
+`kubernetes` step과 exit handler의 `cleanup` step은 ServiceAccount `ci-forge-kube`로 실행합니다. token은 volume `kube-api`에서 받습니다.
 
-- `kube-token`은 projected volume입니다. 내용은 token(1시간), `kube-root-ca.crt`의 CA, namespace입니다.
+- `kube-api`은 projected volume입니다. 내용은 token(1시간), `kube-root-ca.crt`의 CA, namespace입니다.
 - kubelet이 token을 그 Pod에 묶어 발급하고 만료 전에 갱신합니다. token은 Pod가 지워지면 효력을 잃습니다.
 - kubectl과 검사가 쓰는 container만 이 volume을 `/var/run/secrets/kubernetes.io/serviceaccount`에 mount합니다. 그 container는 `cleanup` init container, `kubernetes`의 main container, `cleanup` step입니다.
 - checkout init container와 Argo executor container는 이 volume을 mount하지 않습니다. executor는 같은 경로에 `ci-verify.service-account-token`을 mount합니다.
@@ -82,7 +82,7 @@ template의 `automountServiceAccountToken: true`로는 token을 받을 수 없�
 `scripts/ci_contract.py`가 이 규칙을 검사합니다. 검사 내용은 다음과 같습니다.
 
 - 어떤 step도 `automountServiceAccountToken`을 쓰지 않습니다.
-- Role이 묶인 ServiceAccount로 실행하는 step은 checkout을 뺀 모든 container에 1시간 이하의 token volume을 그 경로로 mount합니다.
+- Role이 묶인 ServiceAccount로 실행하는 step은 위 내용 그대로의 volume `kube-api` 하나만 token volume으로 둡니다. checkout을 뺀 모든 container가 그 volume을 그 경로에 읽기 전용으로 mount합니다.
 - 그 밖의 step과 Workflow 수준 volume에는 token volume이 없습니다.
 - `runtime`은 NodePool `ci-docker`(taint `opspresso.com/ci-docker`)에서 실행합니다. dind sidecar만 privileged이고, 검사 container는
   uid 65534로 socket(group 65534)에 접근합니다.

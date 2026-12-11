@@ -290,16 +290,14 @@ api_accounts = {(s.get("namespace", namespace(b)), s["name"]) for b in objects("
                 if s["kind"] == "ServiceAccount" and s["name"] != "ci-verify"}
 
 
-def token_volumes(template):
-    """Names of the template's volumes that project a ServiceAccount token of at most one hour, with the CA."""
-    names = set()
-    for v in template.get("volumes", []):
-        sources = v.get("projected", {}).get("sources", [])
-        tokens = [x["serviceAccountToken"] for x in sources if "serviceAccountToken" in x]
-        ca = [x["configMap"] for x in sources if x.get("configMap", {}).get("name") == "kube-root-ca.crt"]
-        if tokens and all(t.get("path") == "token" and 0 < t.get("expirationSeconds", 0) <= 3600 for t in tokens) and ca:
-            names.add(v["name"])
-    return names
+# The one token volume: the in-cluster config layout (token of the default audience for one hour, the cluster CA, the
+# namespace).
+TOKEN_VOLUME = {"name": "kube-api", "projected": {"sources": [
+    {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
+    {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+    {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"}}]}},
+]}}
+TOKEN_MOUNT = {"name": TOKEN_VOLUME["name"], "mountPath": TOKEN_PATH, "readOnly": True}
 
 
 def projecting(spec):
@@ -325,12 +323,12 @@ for (ns, name), template in templates.items():
         check(f"{name}/{t['name']}: sets no automountServiceAccountToken, which Argo never writes as true",
               "automountServiceAccountToken" not in t)
         if (ns, account) in api_accounts:
-            volumes = token_volumes(t)
-            mounts = {c["name"]: [m["mountPath"] for m in c.get("volumeMounts", []) if m["name"] in volumes] for c in containers(t)}
-            check(f"{name}/{t['name']}: the {account} token reaches each container but checkout, at {TOKEN_PATH}, from a "
-                  "projected volume of one hour at most",
-                  len(volumes) == 1 and projecting(t) == volumes
-                  and all(paths == ([] if c.startswith("checkout") else [TOKEN_PATH]) for c, paths in mounts.items()))
+            mounts = {c["name"]: [m for m in c.get("volumeMounts", []) if m["name"] in projecting(t) or m["mountPath"] == TOKEN_PATH]
+                      for c in containers(t)}
+            check(f"{name}/{t['name']}: the {account} token reaches each container but checkout, read-only at {TOKEN_PATH}, "
+                  f"from the projected volume {TOKEN_VOLUME['name']} only",
+                  projecting(t) == {TOKEN_VOLUME["name"]} and TOKEN_VOLUME in t["volumes"]
+                  and all(found == ([] if c.startswith("checkout") else [TOKEN_MOUNT]) for c, found in mounts.items()))
         else:
             check(f"{name}/{t['name']}: mounts no ServiceAccount token", not projects_token(t))
         if account in publishers:

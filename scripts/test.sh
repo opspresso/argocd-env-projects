@@ -548,15 +548,15 @@ kube='t.get("serviceAccountName") == "ci-forge-kube"'
 # The chart before the token volume: automountServiceAccountToken: true, which Argo leaves out of the Pod.
 automount_only=$(change_steps "$kube" '
 t["automountServiceAccountToken"] = True
-t["volumes"] = [v for v in t.get("volumes", []) if v["name"] != "kube-token"]
+t["volumes"] = [v for v in t.get("volumes", []) if v["name"] != "kube-api"]
 for c in steps:
-    c["volumeMounts"] = [m for m in c.get("volumeMounts", []) if m["name"] != "kube-token"]')
+    c["volumeMounts"] = [m for m in c.get("volumeMounts", []) if m["name"] != "kube-api"]')
 contract_refuses "ci-forge-kube steps that set automountServiceAccountToken: true" "which Argo never writes as true" "$automount_only"
 contract_refuses "ci-forge-kube steps without a token volume" "token reaches each container but checkout" "$automount_only"
 contract_refuses "a ci-forge-kube container without the token" "token reaches each container but checkout" \
-  "$(change_steps "$kube" 't["container"]["volumeMounts"] = [m for m in t["container"]["volumeMounts"] if m["name"] != "kube-token"]')"
+  "$(change_steps "$kube" 't["container"]["volumeMounts"] = [m for m in t["container"]["volumeMounts"] if m["name"] != "kube-api"]')"
 contract_refuses "the ci-forge-kube token in a checkout container" "token reaches each container but checkout" \
-  "$(change_steps "$kube" '[c.setdefault("volumeMounts", []).append({"name": "kube-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}) for c in steps if c.get("name", "").startswith("checkout")]')"
+  "$(change_steps "$kube" '[c.setdefault("volumeMounts", []).append({"name": "kube-api", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}) for c in steps if c.get("name", "").startswith("checkout")]')"
 contract_refuses "a ci-forge-kube token of more than an hour" "token reaches each container but checkout" \
   "$(change_steps "$kube" '[x["serviceAccountToken"].update(expirationSeconds=7200) for v in t["volumes"] for x in v.get("projected", {}).get("sources", []) if "serviceAccountToken" in x]')"
 contract_refuses "a ServiceAccount token in a ci-verify step" "checks: mounts no ServiceAccount token" \
