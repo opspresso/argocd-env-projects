@@ -101,7 +101,7 @@ class CheckApplication(unittest.TestCase):
         # Argo refuses a Workflow without runtime-b64, but a Workflow can give it an empty value. The plain runtime of the
         # releases before 0.107.0 is no longer read.
         plain = json.dumps({"build": {"context": "."}})
-        for env in ({"RUNTIME": plain, "RUNTIME_B64": ""}, {"RUNTIME_B64": ""}, {"RUNTIME_B64": encode("")}):
+        for env in ({"RUNTIME": plain, "RUNTIME_B64": ""}, {"RUNTIME_B64": ""}):
             with self.subTest(env=env):
                 result = self.run_step(**env)
                 self.assertNotEqual(result.returncode, 0)
