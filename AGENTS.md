@@ -142,8 +142,9 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   a CI node (it tolerates the taint of `ci-release`, `ci-docker` or `ci-sandboxes`, or every taint, or selects `ci-release`) is
   credential-free (`ci-release-build`, no token, no image pull Secret, only `emptyDir`, claim and image volumes and the executor
   token), or is the sandbox pins' `propose` (variable `proposeOnOwnNode`: ServiceAccount `ci-release-propose` with the App key,
-  selecting `ci-release` and its own run label, tolerating only the `ci-release` taint and the NoExecute defaults; the host access,
-  host path and Secret rules still apply). A credential-free Pod selects `ci-release` and the node label
+  selecting `ci-release` and its own run label, with no token and no image pull Secret, tolerating only the `ci-release` taint and
+  the NoExecute defaults; the host access, host path and Secret rules still apply). A `ci-release-propose` Pod anywhere else,
+  `core-2c` included, is refused. A credential-free Pod selects `ci-release` and the node label
   `node-restriction.kubernetes.io/ci-release-run` equal to its own Pod name
   (`{{pod.name}}`; NodePool `ci-release` in terraform-env-opsp requires that label with `Exists`, so Karpenter starts a new
   node per Pod, and a kubelet cannot write the label: each node runs one repository code Pod in its life); only a

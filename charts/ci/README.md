@@ -234,6 +234,8 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
   - 예외 하나: pin 갱신의 `propose`(ServiceAccount `ci-release-propose`, GitHub App 키)는 자격 증명을 가지고 `ci-release`에서 실행합니다.
     조건은 위와 같은 새 노드(`ci-release` 선택, run label이 자기 Pod 이름)이고, toleration은 `ci-release` taint와 NoExecute 기본값뿐입니다.
     privileged·host network·PID·IPC·hostPath를 쓰지 못하고, Secret 규칙도 그대로 적용됩니다. 다른 ServiceAccount에는 이 예외가 없습니다.
+    자격 증명이 없는 Pod처럼 ServiceAccount token을 mount하지 않고(`automountServiceAccountToken: false`) image pull Secret도 없어야 합니다.
+    `ci-release-propose` Pod는 이 조건에서만 허용합니다. `core-2c`를 포함한 다른 곳의 `ci-release-propose` Pod는 거부합니다.
     이유와 남은 위험은 [Sandbox pin 갱신](#sandbox-pin-갱신)에 있습니다.
   - privileged container와 host network·PID·IPC는 자격 증명이 없는 Pod만 씁니다. hostPath는 어떤 Pod도 쓰지 않습니다.
   - 그 밖의 Pod(위 `propose` 예외 제외)는 required node affinity `karpenter.sh/nodepool In [core-2c]`로 NodePool `core-2c`에서만 실행합니다.
@@ -306,7 +308,7 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
   - 파일 시스템: 노드 root는 claim에 조작한 ext4 image를 쓸 수 있습니다. claim을 mount하는 노드의 kernel과 EBS CSI driver가 그 image를 해석합니다.
     아래의 내용 검사는 이 계층을 다루지 않습니다. 그래서 `propose`는 공유 플랫폼 서비스가 실행되는 `core-2c`가 아니라,
     `update`처럼 자기만 쓰는 새 `ci-release` 노드에서 claim을 mount합니다. policy `agent-release-pods`는 이 ServiceAccount에만 이 예외를 허용합니다.
-    policy는 `core-2c`의 `propose`도 계속 허용합니다. `propose`를 `core-2c`에 두는 template은 `scripts/ci_contract.py`가 거부합니다.
+    policy는 `ci-release-propose` Pod를 이 조건에서만 허용하고, `core-2c`를 포함한 다른 곳에서는 거부합니다.
   - 남은 위험: 조작한 image로 `propose` 노드의 kernel을 장악하면 그 노드의 App 개인 키를 얻습니다.
     App 키로는 App이 설치된 모든 저장소에 대해 App 권한(Contents·Pull requests·Commit statuses)의 token을 만들 수 있습니다. `propose`가 받는 한 저장소 token보다 넓습니다.
   - 내용: `propose`는 claim의 내용을 그대로 믿지 않습니다.
@@ -346,10 +348,15 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
 - 비용과 용량: pin 실행 하나가 `ci-release` 노드 두 개(`update`, `propose`)를 차례로 새로 만들고, 노드마다 시작과 image pull을 기다립니다.
   - 두 claim은 zone 2c에 있으므로 `propose` 노드도 2c에 생깁니다. `ci-release`는 Spot을 먼저 쓰고, Spot이 없으면 on-demand를 씁니다.
   - NodePool `limits.cpu: 16`은 8 CPU 노드 2개입니다. `update` 노드가 지워지는 동안 릴리즈 `build`가 다른 노드를 쓰고 있으면, `propose`는 `update` 노드가 지워질 때까지 `Pending`으로 기다립니다.
-  - `propose`에는 재시도가 없습니다. Spot 회수로 멈추면 그 실행은 실패하고 다음 날 다시 실행합니다.
-- 실패 처리: init container `propose`가 1로 끝나면 step은 `Failed`이고, SIGTERM(143)으로 끝나면 `Error`("Pod failed before main container starts")입니다.
-  `argo stop`은 `Pending` Pod를 지우고, kubelet이 init container에 SIGTERM을 보냅니다. `github_app.py`는 `finally`에서 token을 폐기합니다.
-  `activeDeadlineSeconds`도 그대로 적용됩니다. `ci-status`의 `post`도 같습니다.
+  - Spot 회수는 `propose`를 다시 실행하게 합니다. 아래 실패 처리를 봅니다.
+- 실패 처리: `propose`는 init container이므로, 실행 중인 Pod와 Argo node는 `Pending`입니다. `ci-status`의 `post`도 같습니다.
+  - `propose`가 0이 아닌 값으로 끝나면 step은 `Failed`이고, message는 로그의 마지막 줄입니다.
+  - Spot 회수나 eviction으로 Pod가 지워지면 Argo 4.1.6은 `Pending` node의 Pod를 같은 이름으로 다시 만듭니다(`operator.go`의 Pod 누락 처리).
+    run label도 같으므로 Karpenter가 새 노드를 만들고, `propose`는 처음부터 다시 실행합니다. 같은 시도의 같은 입력이므로 같은 run label을 다시 써도 됩니다.
+    `propose`는 다시 실행해도 결과가 같습니다. push는 `--force-with-lease`로 보호되고, branch가 이미 같은 pin을 가지면 push하지 않습니다.
+  - `activeDeadlineSeconds`를 넘기면 kubelet이 Pod를 멈추고 Pod 객체는 남습니다. step은 Pod의 message("Pod was active on the node longer than the specified deadline")로 `Failed`가 됩니다.
+    SIGTERM(143)으로 끝난 init container 자체는 Argo가 실패 이유로 쓰지 않습니다. Pod message가 없으면 step은 `Error`("Pod failed before main container starts")입니다.
+  - 지워지거나 멈추는 container는 SIGTERM을 받고, `github_app.py`는 `finally`에서 token을 폐기합니다. `argo stop`도 `Pending` Pod를 지웁니다.
 
 **남은 단계:** `publish`(prod ECR), `deploy`(argocd-env-apps), `verify-prod`, GitHub Release는 다음 변경에서 추가합니다.
 `release.mode: publish`는 그 변경과 dry 실행 한 번이 더 성공한 뒤 켭니다.
@@ -418,6 +425,7 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
 - `read`와 `post`는 init container입니다. main container는 `true`만 실행하고 volume을 mount하지 않습니다.
   Argo 4.1.6은 main container의 volume mount를 Argo `wait` container에 복사하지만(`addOutputArtifactsVolumes`), init container의 mount는 복사하지 않습니다.
   그래서 App 키는 `wait` container에 가지 않습니다. 로그는 init container `read`·`post`에 있습니다.
+  init container가 실행 중인 Pod는 `Pending`이므로, 그 Pod가 지워지면 Argo가 같은 이름으로 다시 만듭니다([Sandbox pin 갱신](#sandbox-pin-갱신)의 실패 처리).
 - `post`(App 키)는 `core-2c`에서만, EventSource와 Sensor는 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
   admission policy `agent-release-pods`는 App 개인 키를 `ci-status`와 `ci-release-propose`(pin 갱신)에만 허용합니다.
 

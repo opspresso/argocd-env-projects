@@ -637,11 +637,13 @@ if pods_policy:
           variables.get("ownNode") == flat(f"""
             has(object.spec.nodeSelector) && '{RUN_LABEL}' in object.spec.nodeSelector
             && object.spec.nodeSelector['{RUN_LABEL}'] == object.metadata.name"""))
-    check(f"{POLICY}: the one credential Pod on a CI node is ci-release-propose, on a new ci-release node of its own, tolerating only "
-          "the ci-release taint and the NoExecute defaults",
+    check(f"{POLICY}: the one credential Pod on a CI node is ci-release-propose, on a new ci-release node of its own, without a token "
+          "or an image pull Secret, tolerating only the ci-release taint and the NoExecute defaults",
           variables.get("proposeOnOwnNode") == flat("""
             has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-propose'
             && variables.onRelease && variables.ownNode
+            && has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false
+            && (!has(object.spec.imagePullSecrets) || object.spec.imagePullSecrets.size() == 0)
             && (!has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
             && ((t.key == 'opspresso.com/ci-release' && has(t.value) && t.value == 'true' && (!has(t.operator) || t.operator == 'Equal'))
             || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute'))))""")
@@ -672,19 +674,21 @@ if pods_policy:
           mounted_by <= {(ns, n) for ns in release_namespaces for n in (STATUS, "agent-forge-sandbox-pins")})
     validations = [flat(v["expression"]) for v in policy["spec"]["validations"]]
     check(f"{POLICY}: refuses a credential on ci-release but propose's on its own node, any other credential Pod without the affinity "
-          "or with another toleration, repository code on a used node, host access for every credential Pod, a Secret for another "
-          "account, Secrets in projected volumes and env, placement by name and ephemeral containers",
-          len(validations) == 12
-          and validations[:7] == ["!variables.mayRunOnCiNodes || variables.credentialFree || variables.proposeOnOwnNode",
+          "or with another toleration, propose anywhere else, repository code on a used node, host access for every credential Pod, "
+          "a Secret for another account, Secrets in projected volumes and env, placement by name and ephemeral containers",
+          len(validations) == 13
+          and validations[:8] == ["!variables.mayRunOnCiNodes || variables.credentialFree || variables.proposeOnOwnNode",
                                   "variables.credentialFree || variables.onTrustedPool || variables.proposeOnOwnNode",
                                   "variables.credentialFree || variables.coreTolerationsOnly || variables.proposeOnOwnNode",
+                                  "!has(object.spec.serviceAccountName) || object.spec.serviceAccountName != 'ci-release-propose' "
+                                  "|| variables.proposeOnOwnNode",
                                   "!variables.credentialFree || variables.onRelease",
                                   "!variables.credentialFree || variables.ownNode", "!variables.hostAccess || variables.credentialFree",
                                   "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"]
-          and validations[10:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",
+          and validations[11:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",
                                   "!has(request.subResource) || request.subResource != 'ephemeralcontainers'"]
-          and "variables.secretReaders[v.secret.secretName]" in validations[7] and "!has(x.secret)" in validations[8]
-          and "secretKeyRef" in validations[9] and "secretRef" in validations[9])
+          and "variables.secretReaders[v.secret.secretName]" in validations[8] and "!has(x.secret)" in validations[9]
+          and "secretKeyRef" in validations[10] and "secretRef" in validations[10])
 
 
 def one_policy(name):

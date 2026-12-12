@@ -871,6 +871,13 @@ contract_refuses "a release Pod policy that lets propose off NodePool ci-release
   "$(sed 's/&& variables.onRelease && variables.ownNode$/\&\& variables.ownNode/' <<<"$ci")"
 contract_refuses "a release Pod policy that lets propose tolerate any taint" "the one credential Pod on a CI node is ci-release-propose" \
   "$(sed "s/((t.key == 'opspresso.com\/ci-release' \&\& /((t.key != '' \&\& /" <<<"$ci")"
+# propose is admitted only on its own ci-release node, without a token or an image pull Secret, as a credential-free Pod.
+contract_refuses "a release Pod policy that admits propose on core-2c" "propose anywhere else" \
+  "$(sed "/object.spec.serviceAccountName != 'ci-release-propose' || variables.proposeOnOwnNode/d" <<<"$ci")"
+contract_refuses "a release Pod policy that admits propose with a ServiceAccount token" "without a token or an image pull Secret" \
+  "$(sed 's/ \&\& object.spec.automountServiceAccountToken == false$//' <<<"$ci")"
+contract_refuses "a release Pod policy that admits propose with an image pull Secret" "without a token or an image pull Secret" \
+  "$(sed 's/ || object.spec.imagePullSecrets.size() == 0)$/ || true)/' <<<"$ci")"
 contract_refuses "a release Pod policy that lets propose use the host" "host access for every credential Pod" \
   "$(sed 's/- expression: "!variables.hostAccess || variables.credentialFree"/- expression: "!variables.hostAccess || variables.credentialFree || variables.proposeOnOwnNode"/' <<<"$ci")"
 contract_refuses "a release Pod policy that admits a credential Pod tolerating any tier" "tolerates only the core-2c taint" \
