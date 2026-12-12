@@ -734,8 +734,8 @@ if workflows_policy:
                                 && (!has(p.value) || (!p.value.contains('{{') && !p.value.contains('}}')))
                                 && (!has(p.default) || (!p.default.contains('{{') && !p.default.contains('}}'))))"""),
                               flat("""request.operation == 'CREATE' || (variables.spec.workflowTemplateRef == oldObject.spec.workflowTemplateRef
-                                && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
-                                : !has(oldObject.spec.arguments)))"""),
+                                && (has(variables.spec.arguments) && has(variables.spec.arguments.parameters) ? variables.spec.arguments.parameters : [])
+                                == (has(oldObject.spec.arguments) && has(oldObject.spec.arguments.parameters) ? oldObject.spec.arguments.parameters : []))"""),
                               flat("""request.operation == 'CREATE' || !has(oldObject.status) || !has(oldObject.status.phase)
                                 || !(oldObject.status.phase in ['Succeeded', 'Failed', 'Error'])
                                 || (has(object.status) && has(object.status.phase) && object.status.phase == oldObject.status.phase)""")])
