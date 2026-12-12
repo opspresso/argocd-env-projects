@@ -846,14 +846,15 @@ if status_sensors:
     source = one("EventSource", "ci-workflows")
     VERIFY_LABEL = {"key": "ci.opspresso.com/pipeline", "operation": "==", "value": "verify"}
     COMPLETED_LABEL = {"key": "workflows.argoproj.io/completed", "operation": "==", "value": "true"}
-    check("ci-workflows: as ci-watch, off the CI NodePools, sends one ADD when a verify Workflow starts and one when it "
-          "completes, and nothing for a Workflow created before it started",
+    check("ci-workflows: as ci-watch, on NodePool core-2c, sends one ADD when a verify Workflow starts and one when it "
+          "completes, and at its start one for each kept completed Workflow, none for a started one",
           sorted(source["spec"]) == ["eventBusName", "resource", "template"]
           and source["spec"]["template"]["serviceAccountName"] == "ci-watch"
-          and source["spec"]["template"].get("affinity") == OFF_CI_NODES
+          and source["spec"]["template"].get("affinity") == TRUSTED_POOL
+          and source["spec"]["template"].get("tolerations") == CORE_TOLERATIONS
           and source["spec"]["resource"] == {f"{ns}-{event}": {
               "namespace": ns, "group": "argoproj.io", "version": "v1alpha1", "resource": "workflows", "eventTypes": ["ADD"],
-              "filter": {"afterStart": True, "labels": [VERIFY_LABEL] + ([COMPLETED_LABEL] if event == "completed" else [])}}
+              "filter": {"afterStart": event == "started", "labels": [VERIFY_LABEL] + ([COMPLETED_LABEL] if event == "completed" else [])}}
               for ns in watched for event in ("started", "completed")})
     check(f"{STATUS}: the Sensor runs as ci-status-sensor, off the CI NodePools",
           sensor["spec"]["template"]["serviceAccountName"] == "ci-status-sensor"

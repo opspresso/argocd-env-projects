@@ -709,8 +709,18 @@ for d in docs:
         data = d["spec"]["dependencies"][0]["filters"]["data"]
         data[:] = [f for f in data if "sha" not in f["path"]]
 print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
-contract_refuses "a status EventSource that replays old Workflows" "sends one ADD when a verify Workflow starts" \
+contract_refuses "a status EventSource that replays started Workflows" "sends one ADD when a verify Workflow starts" \
   "$(sed 's/afterStart: true/afterStart: false/' <<<"$ci")"
+contract_refuses "a status EventSource that drops a result across its restart" "sends one ADD when a verify Workflow starts" \
+  "$(sed 's/afterStart: false/afterStart: true/' <<<"$ci")"
+contract_refuses "a status EventSource on a Spot node" "sends one ADD when a verify Workflow starts" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "EventSource" and d["metadata"]["name"] == "ci-workflows":
+        d["spec"]["template"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"][0]["values"] = ["core-2c", "general"]
+print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
 contract_refuses "a status EventSource that sends every update" "sends one ADD when a verify Workflow starts" \
   "$(sed 's/eventTypes: \[ADD\]/eventTypes: [ADD, UPDATE]/' <<<"$ci")"
 contract_refuses "a completed source without the completed label" "sends one ADD when a verify Workflow starts" \

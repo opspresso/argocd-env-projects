@@ -433,7 +433,7 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
   Argo 4.1.6은 main container의 volume mount를 Argo `wait` container에 복사하지만(`addOutputArtifactsVolumes`), init container의 mount는 복사하지 않습니다.
   그래서 App 키는 `wait` container에 가지 않습니다. 로그는 init container `read`·`post`에 있습니다.
   init container가 실행 중인 Pod는 `Pending`이므로, 그 Pod가 지워지면 Argo가 같은 이름으로 다시 만듭니다([Sandbox pin 갱신](#sandbox-pin-갱신)의 실패 처리).
-- `post`(App 키)는 `core-2c`에서만, EventSource와 Sensor는 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
+- `post`(App 키)와 EventSource `ci-workflows`는 `core-2c`에서만, Sensor는 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
   admission policy `agent-release-pods`는 App 개인 키를 `ci-status`와 `ci-release-propose`(pin 갱신)에만 허용합니다.
 
 - Workflow `ci-status`는 성공하면 10분, 실패하면 3일(EventBus stream의 `maxAge`와 같음) 뒤 지워집니다.
@@ -442,9 +442,12 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
 **상태가 갱신되지 않는 경우:** 다음 경우 commit status가 마지막 값(`pending`)에 머물거나 아예 없습니다.
 required check는 통과하지 않으므로 merge는 막힙니다(fail-closed).
 
-- EventSource가 다시 시작하기 전에 만든 verify Workflow: EventSource는 자기가 시작하기 전에 만든 Workflow의 이벤트를 버립니다(`afterStart: true`).
-  그래서 재시작 전에 시작해 재시작 뒤에 끝난 Workflow는 결과가 게시되지 않습니다. 재시작이 남은 Workflow를 모두 다시 게시하지 않게 하려는 선택입니다.
+- EventSource가 다시 시작하는 동안 시작한 verify Workflow: `pending`은 다시 게시하지 않습니다(시작 이벤트는 `afterStart: true`).
+  결과는 게시됩니다. 완료 이벤트는 `afterStart: false`라서, EventSource가 시작할 때 남아 있는 완료된 verify Workflow마다
+  이벤트를 하나씩 보내고 Workflow `ci-status`가 결과를 다시 게시합니다. 같은 결과를 다시 게시하므로 안전합니다.
   verify Workflow는 7~14일 남으므로 재시작마다 Workflow `ci-status`가 수십 개 생깁니다.
+  재시작을 줄이려고 EventSource는 `core-2c`(on-demand, consolidation 없음)에서 실행합니다. 이전에는 `general` Spot 노드에서 실행했고,
+  Spot 회수로 재시작하면서 완료 이벤트를 버려 상태가 `pending`에 머물렀습니다(2026-12-12).
 - Workflow `ci-status`가 실패한 경우: GitHub API 오류가 재시도 3번 뒤에도 계속되면 실패합니다. 실패한 Workflow는 3일 남습니다.
   `kubectl -n agent-release get workflows -l ci.opspresso.com/pipeline=status`로 확인합니다.
 - retry한 verify Workflow: 다시 끝날 때 결과를 게시하지만, retry가 시작할 때 `pending`으로 바꾸지는 않습니다.

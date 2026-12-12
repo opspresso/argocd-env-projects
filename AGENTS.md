@@ -172,8 +172,10 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   `ci-workflows` (`ci-watch`: get, list and watch Workflows in the verify namespaces) and Sensor `ci-status` (`ci-status-sensor`: create
   Workflows in the release namespace) run in `agent-ci`; every Role in `agent-ci` grants Argo resources only. The EventSource has two
   label-filtered ADD sources per verify namespace (`<namespace>-started` on `ci.opspresso.com/pipeline=verify`, `<namespace>-completed`
-  also on `workflows.argoproj.io/completed=true`, both `afterStart: true`), so each verify Workflow sends one event when it starts and one
-  when it completes, and no UPDATE. The Sensor accepts only the `repo` argument and template of a repository configured for that
+  also on `workflows.argoproj.io/completed=true`), so each verify Workflow sends one event when it starts and one
+  when it completes, and no UPDATE. Only the started sources use `afterStart: true`: when the EventSource starts, the completed sources
+  send one event per kept completed verify Workflow, so a result is posted across a restart (posting again is safe). The EventSource
+  runs on NodePool `core-2c` with its taint, so restarts are rare. The Sensor accepts only the `repo` argument and template of a repository configured for that
   namespace, starts Workflow `ci-status`, and passes only the namespace, name and `sha`, each through an anchored filter. Workflow
   `ci-status` (account `ci-status`) holds mutex `ci-status-<sha>` and stays 10 minutes after success, 3 days after failure. Its `read`
   container (token from `kube-api`) checks the repository, the namespace, the name, `workflowTemplateRef`, the `sha` argument and the

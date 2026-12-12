@@ -126,9 +126,12 @@ Two events for each verify Workflow, and no other. The controller labels a verif
 Events 1.9 makes filter.labels the label selector of the informer's list and watch, so the API server sends an ADD when
 a Workflow starts to match: source <namespace>-started once at the first reconcile, <namespace>-completed once at the
 end (again after a retry ends). An ADD carries the object only, with no oldBody, and no UPDATE goes through the bus.
-afterStart drops an ADD whose Workflow was created before the EventSource started: a restart reposts nothing, and a
-Workflow that runs across a restart gets no new status. Its status stays as it was (pending, or none), so the
-required check stays unmet until someone posts it (charts/ci README, "커밋 상태").
+afterStart drops an ADD whose Workflow was created before the EventSource started. The started sources use it, so a
+restart posts no pending again. The completed sources do not: when the EventSource starts, the informer's list sends an
+ADD for every completed verify Workflow that is still kept, so a Workflow that ran across a restart gets its result.
+Posting again is safe: Workflow ci-status reads the commit's verify Workflows and posts the same result. The EventSource
+runs on NodePool core-2c (on-demand, no consolidation), so restarts and their replay are rare: rollouts and node
+replacement only. A Spot reclaim of a general node restarted it and left statuses pending.
 */}}
 apiVersion: argoproj.io/v1alpha1
 kind: EventSource
@@ -141,7 +144,14 @@ spec:
     metadata:
       labels:
         ci.opspresso.com/role: eventsource
-    {{- include "ci.offCiNodes" . | nindent 4 }}
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - {key: karpenter.sh/nodepool, operator: In, values: [core-2c]}
+    tolerations:
+      - {key: opspresso.com/tier, operator: Equal, value: core, effect: NoSchedule}
     securityContext:
       runAsUser: 9731
       runAsGroup: 9731
@@ -167,7 +177,7 @@ spec:
       resource: workflows
       eventTypes: [ADD]
       filter:
-        afterStart: true
+        afterStart: {{ eq . "started" }}
         labels:
           - {key: ci.opspresso.com/pipeline, operation: "==", value: verify}
           {{- if eq . "completed" }}
