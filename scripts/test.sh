@@ -1151,6 +1151,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.record()
+        code = int(os.environ.get("GET_CODE", "200"))
+        if code >= 400:
+            return self.respond(code, {"message": "stub"})
         current = os.environ.get("CURRENT_STATE", "")
         statuses = [{"context": "other/check", "state": "failure"}]
         if current:
@@ -1214,6 +1217,13 @@ for current in success failure error; do
       "$(jq -cs 'map(.method)' "$status_dir/requests")"
   else fail "ci-status keeps a final $current status for a late verify Workflow ($(cat "$status_dir/out"))"; fi
 done
+expect "ci-status reads the combined status of the commit for a late verify Workflow" \
+  "^\\[\"GET\",\"/repos/opspresso/agent-forge/commits/$SHA_A/status\\?per_page=100\"\\]$" \
+  "$(jq -cs '.[1] | [.method, .path]' "$status_dir/requests")"
+if GET_CODE=500 status_post 201; then fail "ci-status fails when it cannot read the commit's status"; else
+  expect "ci-status revokes the token when it cannot read the commit's status" '^\["POST","GET","DELETE"\]$' \
+    "$(jq -cs 'map(.method)' "$status_dir/requests")"
+fi
 for current in pending ""; do
   if CURRENT_STATE=$current status_post 201; then
     expect "ci-status sets a status over '${current:-none}' for a late verify Workflow" '^\["POST","GET","POST","DELETE"\]$' \

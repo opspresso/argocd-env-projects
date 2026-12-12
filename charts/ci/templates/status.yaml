@@ -131,8 +131,9 @@ restart posts no pending again. The completed sources do not: when the EventSour
 ADD for every completed verify Workflow that is still kept, so a Workflow that finished or ran across a restart gets its
 result. For a verify Workflow that finished over 6 hours ago, Workflow ci-status posts only when the commit has no final
 argo/verify status (none, or pending): verify Workflows are kept 7 days after success and 14 after failure, so for an
-old commit the kept set can differ from the one at its last post, and a final status stays. The EventSource prefers NodePool core-2c (on-demand, no consolidation) to keep
-restarts rare, and may run on any node off the CI NodePools when core-2c has no room.
+old commit the kept set can differ from the one at its last post, and a final status stays. The EventSource prefers
+NodePool core-2c (on-demand, no consolidation) to keep restarts rare, and may run on any node off the CI NodePools
+when core-2c has no room.
 */}}
 apiVersion: argoproj.io/v1alpha1
 kind: EventSource

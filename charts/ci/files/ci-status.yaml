@@ -181,7 +181,9 @@ spec:
               with github_app.token(name, {"statuses": "write"}) as token:
                   current = None
                   if os.path.exists("/work/late"):
-                      combined = github_app.call("GET", f"/repos/{owner}/{name}/commits/{status['sha']}/status", f"Bearer {token}")
+                      # The newest status of each context; argo/verify is on the first page of up to 100 contexts.
+                      combined = github_app.call("GET", f"/repos/{owner}/{name}/commits/{status['sha']}/status?per_page=100",
+                                                 f"Bearer {token}")
                       current = next((s["state"] for s in combined["statuses"] if s["context"] == "argo/verify"), None)
                   if current not in (None, "pending"):
                       print(f"{status['repository']}@{status['sha']}: argo/verify stays {current} (an old verify Workflow)")
