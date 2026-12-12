@@ -140,7 +140,7 @@ spec:
       initContainers:
         - &checkout
           name: checkout
-          image: alpine/git:v2.54.0
+          image: mirror.gcr.io/alpine/git:v2.54.0@sha256:6a1fdb962814ca11508ca8d1bab94375b5b7ac4e4a9a40981c29fc32c02f095d
           command: [sh, -euc]
           args:
             - |
@@ -182,7 +182,7 @@ spec:
         - name: work
           emptyDir: {}
       container:
-        image: &node node:26.14.0-bookworm
+        image: &node mirror.gcr.io/library/node:26.14.0-bookworm@sha256:9f86aa4ebc43c4d83c6c53ed61ec5b969a5204c6c59af9ff36a1d566b9b6218f
         command: [bash, -euo, pipefail, -c]
         args:
           - |
@@ -225,7 +225,7 @@ spec:
         - *checkout
         # The central Models contract fixture at the commit that agent-forge pins in scripts/fixtures/agent-models.ref.
         - name: checkout-agent-models
-          image: alpine/git:v2.54.0
+          image: mirror.gcr.io/alpine/git:v2.54.0@sha256:6a1fdb962814ca11508ca8d1bab94375b5b7ac4e4a9a40981c29fc32c02f095d
           command: [sh, -euc]
           args:
             - |
@@ -253,7 +253,7 @@ spec:
             - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
         # The Docker CLI and its buildx plugin for the step container.
         - name: tools
-          image: &docker-cli docker:29.9.2-cli
+          image: &docker-cli mirror.gcr.io/library/docker:29.9.2-cli@sha256:5e6baf67325a79f64ed3bed6863954d5e05d0f3d4e57cbdb14809346814bbfdb
           command: [sh, -euc]
           args:
             - cp /usr/local/bin/docker /usr/local/libexec/docker/cli-plugins/docker-buildx /opt/ci/
@@ -265,9 +265,9 @@ spec:
       # at the same path so that bind mounts of the checks resolve.
       sidecars:
         - name: dind
-          image: docker:29.9.2-dind
+          image: mirror.gcr.io/library/docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977
           command: [dockerd-entrypoint.sh]
-          args: [dockerd, --host=unix:///var/run/dind/docker.sock, --group=65534]
+          args: [dockerd, --host=unix:///var/run/dind/docker.sock, --group=65534, --registry-mirror=https://mirror.gcr.io]
           env:
             - {name: DOCKER_TLS_CERTDIR, value: ""}
           securityContext:
@@ -357,7 +357,7 @@ spec:
       initContainers:
         # An ECR token from the Pod Identity role; crane has no AWS credential chain.
         - name: registry-login
-          image: amazon/aws-cli:2.43.7
+          image: mirror.gcr.io/amazon/aws-cli:2.43.7@sha256:7c55c4b0a46756763006bc78766dcbcbb30f1642f26a5ec73b31af255bff12bd
           command: [sh, -euc]
           args:
             - |

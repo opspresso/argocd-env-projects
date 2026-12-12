@@ -52,6 +52,11 @@ main push의 `before`가 모두 0이면(push가 main을 만든 경우) 비교할
 
 ## agent-forge-verify
 
+Docker Hub의 익명 다운로드 한도 때문에 검사가 중단되지 않도록 이 워크플로의 Docker Hub 공개 이미지는 `mirror.gcr.io`에서 다이제스트로 받습니다.
+이미지를 바꿀 때는 원본과 공개 캐시에서 `docker buildx imagetools inspect`로 인덱스의 SHA-256이 같은지 확인합니다.
+`runtime` Pod의 전용 Docker 데몬도 Docker Hub 조회에 이 캐시를 사용합니다. 다른 워크플로와 실행기의 설정에는 적용하지 않습니다.
+
+
 `agent-forge-verify`는 agent-forge `.github/workflows/verify.yml`의 검사를 namespace `agent-ci-docker`에서 실행합니다.
 `runtime` step은 Docker daemon이 필요하므로 Pod마다 privileged dind sidecar를 둡니다. Pod Security `baseline`인 `agent-ci`는 이 sidecar를 거부하므로
 `agent-ci-docker`(Pod Security `privileged`)를 따로 씁니다.
