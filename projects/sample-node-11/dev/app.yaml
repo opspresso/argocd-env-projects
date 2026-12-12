@@ -1,5 +1,5 @@
-# Written by the app-deploy workflow for Deployment 79a8a3ac-d1e5-4311-af30-965f43071bb4. Do not edit.
-deployment: 79a8a3ac-d1e5-4311-af30-965f43071bb4
+# Written by the app-deploy workflow for Deployment 48a78305-3d0e-4b0d-9420-809eaad286dc. Do not edit.
+deployment: 48a78305-3d0e-4b0d-9420-809eaad286dc
 app:
   controller:
     enabled: true
@@ -79,7 +79,7 @@ app:
       memory: 256Mi
   externalSecrets:
     annotations:
-      force-sync: 79a8a3ac-d1e5-4311-af30-965f43071bb4
+      force-sync: 48a78305-3d0e-4b0d-9420-809eaad286dc
   configmap:
     enabled: true
     data:
@@ -87,7 +87,7 @@ app:
       CACHE_VALKEY_PORT: "6379"
       CACHE_VALKEY_USERNAME: default
   podAnnotations:
-    agentops.clush.net/deployment: 79a8a3ac-d1e5-4311-af30-965f43071bb4
+    agentops.clush.net/deployment: 48a78305-3d0e-4b0d-9420-809eaad286dc
   nodeSelector:
     kubernetes.io/arch: arm64
   resourceQuota:
