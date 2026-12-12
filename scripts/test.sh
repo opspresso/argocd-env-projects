@@ -207,7 +207,7 @@ contract=$(python3 scripts/workflow_contract.py)
 line() { grep -E "^$1 $2( |$)" <<<"$contract" | cut -d' ' -f3-; }
 build_yaml=$(cat charts/delivery/files/app-build-v2.yaml)
 expect "app-build-v2 keeps the step names Agent Runway maps" '^checkout check-application test build build-artifact publish-image publish-artifact$' "$(line app-build-v2 tasks)"
-expect "app-build-v2 takes the source archive and its commit" '^release project source revision applicationSha256 runtime runtime-b64 platforms pipeline$' "$(line app-build-v2 parameters)"
+expect "app-build-v2 takes the source archive and its commit" '^release project source revision applicationSha256 runtime-b64 platforms pipeline$' "$(line app-build-v2 parameters)"
 expect "app-build-v2 returns revision and its artifact identity" '^artifact image revision$' "$(line app-build-v2 outputs)"
 expect "builds from an archive are not serialized" '^$' "$(line app-build-v2 mutexes)"
 expect "the archive checkout has its ServiceAccount" '^delivery-source$' "$(yq 'select(.kind == "ServiceAccount" and .metadata.name == "delivery-source") | .metadata.name' <<<"$delivery")"
@@ -218,7 +218,7 @@ expect "each platform builds on a node of its architecture" 'inputs.parameters.a
 expect "steps run one at a time on the ReadWriteOnce work volume" '^1$' "$(yq '.spec.templates[] | select(.name == "release") | .parallelism' charts/delivery/files/app-build-v2.yaml)"
 refuse "no platform is emulated" 'qemu|binfmt' "$build_yaml"
 expect "app-deploy keeps the step names Agent Runway maps" '^deploy verify$' "$(line app-deploy tasks)"
-expect "app-deploy takes Agent Runway's parameters" '^deployment project environment image application application-b64 host$' "$(line app-deploy parameters)"
+expect "app-deploy takes Agent Runway's parameters" '^deployment project environment image application-b64 host$' "$(line app-deploy parameters)"
 expect "app-deploy returns url" '^url$' "$(line app-deploy outputs)"
 expect "app-remove keeps the step names Agent Runway maps, then cleans up" '^remove verify cleanup$' "$(line app-remove tasks)"
 expect "app-remove takes Agent Runway's parameters" '^deployment project environment$' "$(line app-remove parameters)"
@@ -234,21 +234,22 @@ expect "only deploy, remove, write and prune hold the deploy key, as delivery-gi
 expect "a changed declaration exits 3 for Agent Runway" 'exit 3' "$build_yaml"
 expect "a missing declaration exits 4 for Agent Runway" 'exit 4' "$build_yaml"
 expect "app-deploy-eb keeps app-deploy's step names" '^deploy verify$' "$(line app-deploy-eb tasks)"
-expect "app-deploy-eb takes the native artifact and Target" '^deployment project environment artifact artifact-b64 application application-b64 host target target-b64$' "$(line app-deploy-eb parameters)"
+expect "app-deploy-eb takes the native artifact and Target" '^deployment project environment artifact-b64 application-b64 host target-b64$' "$(line app-deploy-eb parameters)"
 expect "app-deploy-eb returns url" '^url$' "$(line app-deploy-eb outputs)"
 expect "app-remove-eb keeps app-remove's step names" '^remove verify$' "$(line app-remove-eb tasks)"
-expect "app-remove-eb takes app-remove's parameters and the Target" '^deployment project environment target target-b64$' "$(line app-remove-eb parameters)"
+expect "app-remove-eb takes app-remove's parameters and the Target" '^deployment project environment target-b64$' "$(line app-remove-eb parameters)"
 expect "app-deploy-vmss keeps app-deploy-eb's step names" '^deploy verify$' "$(line app-deploy-vmss tasks)"
-expect "app-deploy-vmss takes app-deploy-eb's parameters" '^deployment project environment artifact artifact-b64 application application-b64 host target target-b64$' "$(line app-deploy-vmss parameters)"
+expect "app-deploy-vmss takes app-deploy-eb's parameters" '^deployment project environment artifact-b64 application-b64 host target-b64$' "$(line app-deploy-vmss parameters)"
 expect "app-deploy-vmss returns url" '^url$' "$(line app-deploy-vmss outputs)"
 expect "app-remove-vmss keeps app-remove-eb's step names" '^remove verify$' "$(line app-remove-vmss tasks)"
-expect "app-remove-vmss takes app-remove-eb's parameters" '^deployment project environment target target-b64$' "$(line app-remove-vmss parameters)"
+expect "app-remove-vmss takes app-remove-eb's parameters" '^deployment project environment target-b64$' "$(line app-remove-vmss parameters)"
 for name in app-deploy-eb app-remove-eb app-deploy-vmss app-remove-vmss; do
   expect "$name shares the environment mutex" '^deploy-\{\{workflow\.parameters\.project\}\}-\{\{workflow\.parameters\.environment\}\}$' "$(line $name mutexes)"
 done
 # The controller evaluates double-brace text that reaches its substitution. Agent Runway's encoded parameters reach
 # every step that reads user text (workflow_contract.py), and two admission policies refuse what is left in
-# app-delivery: a Workflow argument with an opening double brace, and a task result with double braces.
+# app-delivery: a Workflow argument with an opening double brace or with a plain runtime, application, artifact or
+# target, and a task result with double braces.
 expect "every step that reads user text decodes the encoded parameter" \
   '^app-build-v2:check-application:RUNTIME app-build-v2:publish-artifact:RUNTIME app-deploy:deploy:APPLICATION app-deploy:verify:APPLICATION ' \
   "$(line all encoded-readers)"
@@ -281,7 +282,9 @@ rules app-delivery-arguments \
   "Workflow parameters in app-delivery give their values, not valueFrom." \
   "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, !has(p.valueFrom))" \
   "Workflows in app-delivery pass no artifacts." \
-  "!has(object.spec.arguments) || !has(object.spec.arguments.artifacts) || size(object.spec.arguments.artifacts) == 0"
+  "!has(object.spec.arguments) || !has(object.spec.arguments.artifacts) || size(object.spec.arguments.artifacts) == 0" \
+  "Workflows in app-delivery pass runtime, application, artifact and target base64-encoded as <name>-b64. Agent Runway 0.107.0 and later send that form." \
+  "!has(object.spec.arguments) || !has(object.spec.arguments.parameters) || object.spec.arguments.parameters.all(p, !(p.name in ['runtime', 'application', 'artifact', 'target']))"
 expect "app-delivery-task-results checks every task result write" '^argoproj.io workflowtaskresults CREATE,UPDATE$' \
   "$(policy app-delivery-task-results '.spec.matchConstraints.resourceRules[] | (.apiGroups | join(",")) + " " + (.resources | join(",")) + " " + (.operations | join(","))')"
 rules app-delivery-task-results \
@@ -342,6 +345,28 @@ delivery_contract_refuses "an output artifact" env-cleanup.yaml \
           - name: live" "outputs other than parameters"
 delivery_contract_refuses "a step's standard output as a result" env-cleanup.yaml \
   "{{steps.live.outputs.parameters.live}} == false" "{{steps.live.outputs.result}} == false" "a reference to outputs.result"
+# The same copy for the encoded parameters: a template that takes the plain form again, gives the encoded one a default,
+# reads the plain one, or reads a variable before it decodes it.
+delivery_contract_refuses "a template that declares the plain application again" app-deploy.yaml \
+  "      - name: application-b64
+" "      - name: application
+      - name: application-b64
+" "declares the plain application"
+delivery_contract_refuses "an encoded parameter with a default" app-remove-eb.yaml \
+  "      - name: target-b64
+" "      - name: target-b64
+        value: \"\"
+" "target-b64 is required and has no default"
+delivery_contract_refuses "a step that reads the plain parameter" app-deploy.yaml \
+  "          - {name: HOST, value: \"{{workflow.parameters.host}}\"}
+          - {name: DEPLOYMENT" "          - {name: HOST, value: \"{{workflow.parameters.host}}\"}
+          - {name: PLAIN, value: \"{{workflow.parameters.application}}\"}
+          - {name: DEPLOYMENT" "reads the plain application"
+delivery_contract_refuses "a step that reads the runtime before it decodes it" app-build-v2.yaml \
+  "            RUNTIME=\$(printf '%s' \"\$RUNTIME_B64\" | base64 -d)
+" "            echo \"\$RUNTIME\" > /dev/null
+            RUNTIME=\$(printf '%s' \"\$RUNTIME_B64\" | base64 -d)
+" "reads RUNTIME before it decodes it"
 rm -rf "$contract_copy"
 expect "VM Target steps act as delivery-target" '^app-deploy-eb:deploy app-deploy-eb:verify app-remove-eb:remove app-remove-eb:verify app-deploy-vmss:deploy app-deploy-vmss:verify app-remove-vmss:remove app-remove-vmss:verify$' "$(line all delivery-target)"
 expect "app-deploy-eb verifies the native artifact before bundling" 'artifacts.py download' "$(cat charts/delivery/files/app-deploy-eb.yaml)"
@@ -360,7 +385,9 @@ fi
 
 # target.sh: the Target must be of the step's kind, name its fields and use an Agent Runway deploy role.
 target_json='{"kind":"aws-eb","name":"prod-eb","region":"ap-northeast-2","instanceSubnets":["subnet-a","subnet-b"],"deployRole":"arn:aws:iam::123456789012:role/agent-runway-target-deploy"}'
-target() { (PROJECT=todo ENVIRONMENT=prod TARGET_KIND=aws-eb TARGET=$1; set -eu; . charts/delivery/files/target.sh; shift; "$@"); }
+# Agent Runway sends the Target base64-encoded as target-b64, which the steps pass as TARGET_B64.
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+target() { (PROJECT=todo ENVIRONMENT=prod TARGET_KIND=aws-eb TARGET_B64=$(b64 "$1"); set -eu; . charts/delivery/files/target.sh; shift; "$@"); }
 expect "target.sh joins a list field" '^subnet-a,subnet-b$' "$(target "$target_json" list instanceSubnets)"
 # Instances in the load balancer's subnets (a VPC without NAT, such as the default VPC) need a public address.
 expect "target.sh gives instances in the load balancer subnets a public address" '^true$' \
@@ -402,7 +429,7 @@ STUB
 chmod +x "$sts_dir/bin/az"
 printf 'projected-token' > "$sts_dir/token"
 azure_json='{"kind":"azure-vmss","tenantId":"b84c843a-4ece-4ef7-8788-372e1f232c0a","subscriptionId":"ce097188-9b76-44f9-8bbd-366ae73ade04","deployClientId":"9d46ecbc-80b8-467f-8e8c-85bd727d274f"}'
-azure() { (PROJECT=todo ENVIRONMENT=prod TARGET_KIND=azure-vmss TARGET=$1 AZURE_FEDERATED_TOKEN_FILE=${2:-$sts_dir/token}; set -eu; . charts/delivery/files/target.sh; azure_login); }
+azure() { (PROJECT=todo ENVIRONMENT=prod TARGET_KIND=azure-vmss TARGET_B64=$(b64 "$1") AZURE_FEDERATED_TOKEN_FILE=${2:-$sts_dir/token}; set -eu; . charts/delivery/files/target.sh; azure_login); }
 login_args=$(sts azure "$azure_json" | paste -sd ' ' -)
 expect "azure_login signs in with the deploy app and the projected token" '^login --service-principal --username 9d46ecbc-80b8-467f-8e8c-85bd727d274f --tenant b84c843a-4ece-4ef7-8788-372e1f232c0a --federated-token projected-token ' "$login_args"
 expect "azure_login selects the Target's subscription" ' account set --subscription ce097188-9b76-44f9-8bbd-366ae73ade04$' "$login_args"

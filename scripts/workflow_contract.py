@@ -135,9 +135,10 @@ for task, step in build.items():
     assert step.get("activeDeadlineSeconds", 0) < workflow_deadline, f"{task} deadline exceeds the Workflow deadline"
 
 # The controller evaluates double-brace text in the parameter values and the task outputs that it substitutes. Agent
-# Runway sends the parameters that carry user text base64-encoded as <name>-b64. Every template that takes one of them
-# takes the encoded form too, both optional until the plain form goes, and every container that reads <NAME> reads
-# <NAME>_B64 and decodes it: in its own script, through target.sh (sourced before the first use) or through artifacts.py.
+# Runway sends the parameters that carry user text base64-encoded as <name>-b64, and the templates take only that form:
+# no template declares or reads the plain parameter, the encoded one has no default (Argo refuses a Workflow without
+# it), and every container that reads <NAME> gets only <NAME>_B64 and decodes it: in its own script, through target.sh
+# (sourced before the first use) or through artifacts.py.
 ENCODED = {"runtime": "RUNTIME", "application": "APPLICATION", "artifact": "ARTIFACT", "target": "TARGET"}
 DECODED_BY_TARGET_SH = {"TARGET", "APPLICATION", "ARTIFACT"}
 readers = []
@@ -145,9 +146,9 @@ for name in ENTRYPOINTS:
     spec = load(name)["spec"]
     declared = {p["name"]: p for p in spec.get("arguments", {}).get("parameters", [])}
     for parameter in ENCODED:
-        if parameter in declared:
-            assert declared[parameter].get("value") == "" and declared.get(f"{parameter}-b64", {}).get("value") == "", \
-                f"{name}: {parameter} and {parameter}-b64 are both optional"
+        assert parameter not in declared, f"{name} declares the plain {parameter}"
+        if f"{parameter}-b64" in declared:
+            assert set(declared[f"{parameter}-b64"]) == {"name"}, f"{name}: {parameter}-b64 is required and has no default"
     for step in spec["templates"]:
         for container in [step.get("container")] + step.get("initContainers", []):
             if not container:
@@ -155,11 +156,12 @@ for name in ENTRYPOINTS:
             env = {item["name"]: item.get("value", "") for item in container.get("env", [])}
             script = (container.get("args") or [""])[0]
             for parameter, variable in ENCODED.items():
-                if env.get(variable) != f"{{{{workflow.parameters.{parameter}}}}}":
-                    assert f"workflow.parameters.{parameter}}}" not in json.dumps(container), f"{name}:{step['name']} reads {parameter} other than as {variable}"
+                if env.get(f"{variable}_B64") != f"{{{{workflow.parameters.{parameter}-b64}}}}":
+                    assert f"workflow.parameters.{parameter}-b64}}" not in json.dumps(container), \
+                        f"{name}:{step['name']} reads {parameter}-b64 other than as {variable}_B64"
                     continue
-                assert env.get(f"{variable}_B64") == f"{{{{workflow.parameters.{parameter}-b64}}}}", f"{name}:{step['name']} lacks {variable}_B64"
-                inline = f'if [ -n "${variable}_B64" ]; then {variable}=$(printf \'%s\' "${variable}_B64" | base64 -d)'
+                assert variable not in env, f"{name}:{step['name']} sets {variable} next to {variable}_B64"
+                inline = f'{variable}=$(printf \'%s\' "${variable}_B64" | base64 -d)'
                 sourced = script.find(". /etc/delivery-scripts/target.sh")
                 uses = [i for i in (script.find(f'"${variable}"'), script.find(f"${{{variable}")) if i >= 0]
                 if inline in script:
@@ -170,14 +172,14 @@ for name in ENTRYPOINTS:
                     assert variable == "RUNTIME" and container.get("command", [])[-1:] == ["/scripts/artifacts.py"], \
                         f"{name}:{step['name']} never decodes {variable}_B64"
                 readers.append(f"{name}:{step['name']}:{variable}")
-# No reference outside those env entries (a DAG argument, a sidecar, a script) would receive the empty plain value.
-# The loaded template expands the YAML anchors that the VM Target steps share.
+# No reference outside those env entries (a DAG argument, a sidecar, a script) reads an encoded parameter, and nothing
+# reads a plain one. The loaded template expands the YAML anchors that the VM Target steps share.
 for name in ENTRYPOINTS:
     text = json.dumps(load(name))
     for parameter, variable in ENCODED.items():
         count = sum(reader.startswith(f"{name}:") and reader.endswith(f":{variable}") for reader in readers)
-        for form in (parameter, f"{parameter}-b64"):
-            assert text.count(f"{{{{workflow.parameters.{form}}}}}") == count, f"{name}: {form} is read outside the decoding steps"
+        assert text.count(f"{{{{workflow.parameters.{parameter}-b64}}}}") == count, f"{name}: {parameter}-b64 is read outside the decoding steps"
+        assert f"{{{{workflow.parameters.{parameter}}}}}" not in text, f"{name} reads the plain {parameter}"
 print("all encoded-readers", " ".join(readers))
 
 # check-application refuses outputs other than the ones the release tasks expect, and the `when` expressions compare

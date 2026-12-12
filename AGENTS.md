@@ -58,16 +58,16 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - The Argo controller evaluates double-brace text in the parameter values and the task outputs that it substitutes.
   Agent Runway sends the parameters that carry user text base64-encoded (`runtime-b64`, `application-b64`,
   `artifact-b64`, `target-b64`; `resource-sync` `manifest`), and every step decodes them in its script, `target.sh` or
-  `artifacts.py`. The plain `runtime`, `application`, `artifact` and `target` are the form of earlier Agent Runway
-  releases; both forms stay optional until that form goes. `check-application` refuses the outputs that a later task
+  `artifacts.py`. The templates take only the encoded form, as required parameters; the plain `runtime`,
+  `application`, `artifact` and `target` of Agent Runway releases before 0.107.0 are gone. `check-application` refuses the outputs that a later task
   reads (`test`, `kind`, `test-image`, `build-image`) unless they match their pattern, and the `when` expressions
   compare them unquoted. Every step output is flat; `scripts/workflow_contract.py` lists each output with the lines
   that write it. Admission policies cover `app-delivery`: `app-delivery-arguments` admits a Workflow with only
-  `workflowTemplateRef` (no `clusterScope`) and `arguments`, literal parameter values without `{{`, and no argument
-  artifacts; `app-delivery-task-results` admits a task result without `{{` or `}}`, with `test` and `live` true or
+  `workflowTemplateRef` (no `clusterScope`) and `arguments`, literal parameter values without `{{`, no parameter named
+  `runtime`, `application`, `artifact` or `target`, and no argument artifacts; `app-delivery-task-results` admits a task result without `{{` or `}}`, with `test` and `live` true or
   false, `kind` container or artifact, and no output artifacts. AppProject `delivery` (argocd-env-addons `charts/argo-cd`) allows
   them by name. `scripts/workflow_contract.py` checks the decoding and the outputs, and `scripts/test_parameters.py`
-  runs the steps with both forms.
+  runs the steps with the encoded form and checks that a plain or empty one stops them.
 - Keep the WorkflowTemplate names, parameters, results and DAG task names of the Workflow contract in
   agent-platform `docs/APP_DELIVERY.md#workflow` (`app-build-v2`: `checkout`, `check-application`, `test`, `build`, `build-artifact`, `publish-image`, `publish-artifact`; `app-deploy`:
   `deploy`, `verify`; `app-remove`: `remove`, `verify`; `resource-sync`: `write`). Agent Runway submits them and maps failed tasks to its steps.

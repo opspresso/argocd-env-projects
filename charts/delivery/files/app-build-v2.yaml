@@ -31,14 +31,10 @@ spec:
       - name: source
       - name: revision
       - name: applicationSha256
-      # The runtime section of the applied declaration, with defaults filled in: JSON, base64-encoded (runtime-b64). A
-      # build or test command may hold braces, and the controller evaluates double-brace text in the parameter values it
-      # substitutes; base64 has none. `runtime` is the plain JSON of the Agent Runway releases before the encoded form.
-      # Remove it when no such release submits builds.
-      - name: runtime
-        value: ""
+      # The runtime section of the applied declaration, with defaults filled in: JSON, base64-encoded. A build or test
+      # command may hold braces, and the controller evaluates double-brace text in the parameter values it substitutes;
+      # base64 has none.
       - name: runtime-b64
-        value: ""
       # Exactly one linux/amd64 or linux/arm64 platform. Tests and builds run natively on that architecture.
       - name: platforms
         value: '["linux/arm64"]'
@@ -194,9 +190,8 @@ spec:
               # Agent Runway reports application_changed for this exit code only (agent-runway APPLICATION_CHANGED_EXIT_CODE).
               exit 3
             fi
-            # Agent Runway sends the runtime base64-encoded (runtime-b64); RUNTIME holds the plain JSON of earlier releases.
-            if [ -n "$RUNTIME_B64" ]; then RUNTIME=$(printf '%s' "$RUNTIME_B64" | base64 -d); fi
-            [ -n "$RUNTIME" ] || { echo "The Workflow has neither runtime-b64 nor runtime"; exit 1; }
+            RUNTIME=$(printf '%s' "$RUNTIME_B64" | base64 -d)
+            [ -n "$RUNTIME" ] || { echo "The Workflow has an empty runtime-b64"; exit 1; }
             printf '%s' "$RUNTIME" > /work/runtime.json
             # The image references of agent-runway IMAGE_REFERENCE: no brace, quote, space or line break.
             image_ref='\A(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?\z'
@@ -222,7 +217,6 @@ spec:
             printf '%s' "$arch" > /work/arch
         env:
           - {name: APPLICATION_SHA256, value: "{{workflow.parameters.applicationSha256}}"}
-          - {name: RUNTIME, value: "{{workflow.parameters.runtime}}"}
           - {name: RUNTIME_B64, value: "{{workflow.parameters.runtime-b64}}"}
           - name: PLATFORMS
             value: '{{workflow.parameters.platforms}}'
@@ -514,8 +508,6 @@ spec:
             value: '{{workflow.parameters.pipeline}}'
           - name: RELEASE
             value: '{{workflow.parameters.release}}'
-          - name: RUNTIME
-            value: '{{workflow.parameters.runtime}}'
           - name: RUNTIME_B64
             value: '{{workflow.parameters.runtime-b64}}'
           - name: NEXUS_USERNAME

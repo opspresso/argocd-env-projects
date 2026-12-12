@@ -26,14 +26,9 @@ spec:
       - name: deployment
       - name: project
       - name: environment
-      # Agent Runway sends the target JSON base64-encoded (target-b64): an install script may hold braces, and the
-      # controller evaluates double-brace text in the parameter values it substitutes; base64 has none. target.sh decodes
-      # it. `target` is the plain JSON of the Agent Runway releases before the encoded form. Remove it when no such
-      # release submits removals.
-      - name: target
-        value: ""
+      # Agent Runway sends the target JSON base64-encoded: an install script may hold braces, and the controller
+      # evaluates double-brace text in the parameter values it substitutes; base64 has none. target.sh decodes it.
       - name: target-b64
-        value: ""
   templates:
     - name: removal
       dag:
@@ -81,7 +76,6 @@ spec:
           - {name: PROJECT, value: "{{workflow.parameters.project}}"}
           - {name: ENVIRONMENT, value: "{{workflow.parameters.environment}}"}
           - {name: DEPLOYMENT, value: "{{workflow.parameters.deployment}}"}
-          - {name: TARGET, value: "{{workflow.parameters.target}}"}
           - {name: TARGET_B64, value: "{{workflow.parameters.target-b64}}"}
           - {name: TARGET_KIND, value: aws-eb}
           - {name: HOME, value: /tmp}

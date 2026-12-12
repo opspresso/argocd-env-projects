@@ -129,11 +129,11 @@ kaniko는 Dockerfile의 `RUN`을 같은 컨테이너에서 실행하므로 빌�
 Argo controller는 parameter 값과 단계 출력을 template에 치환할 때 그 안의 이중 중괄호(`{{...}}`)를 다시 평가합니다. 식(`{{=...}}`) 하나가 controller를 멈추면 클러스터의 모든 Workflow가 멈춥니다. 그래서 사용자 텍스트가 담긴 parameter는 다음 규칙을 따릅니다.
 
 - Agent Runway는 `runtime`·`application`·`artifact`·`target` JSON을 base64로 인코딩해 `runtime-b64`·`application-b64`·`artifact-b64`·`target-b64`로 보냅니다. 단계는 스크립트 안에서 디코딩하므로 명령의 `{{.Id}}` 같은 중괄호가 그대로 남습니다. 대상 단계는 `check-application`, `app-deploy`의 `deploy`·`verify`, `publish-artifact`(`artifacts.py`), VM Target 단계(`target.sh`)입니다. `resource-sync`의 `manifest`는 처음부터 base64입니다.
-- 인코딩하지 않은 `runtime`·`application`·`artifact`·`target`은 인코딩 이전 Agent Runway release가 보내는 형식입니다. 두 형식 모두 선택 parameter이고, 인코딩한 값이 있으면 그 값을 씁니다. 인코딩 이전 release가 더 이상 Workflow를 보내지 않으면 지웁니다.
+- template은 인코딩한 형식만 필수 parameter로 받습니다. 인코딩하지 않은 `runtime`·`application`·`artifact`·`target`은 0.107.0 이전 Agent Runway release의 형식이며, 단계가 읽지 않고 `app-delivery-arguments`가 거부합니다. 이 문서에서 parameter `runtime`·`application`·`artifact`·`target`은 디코딩한 JSON을 뜻합니다.
 - `check-application`은 `when` 식과 image 필드에 들어가는 출력(`test`·`kind`·`test-image`·`build-image`)을 검사한 뒤 씁니다. `when` 식은 출력을 따옴표 없이 비교합니다.
 - 모든 단계 출력은 중첩되지 않은 값입니다. 단어, 검사한 이름, image 참조, 호스트 이름 URL, 한 단계 깊이의 JSON입니다. VM Target 단계는 `target.sh`에서 `host`에 DNS 이름 문자만 허용합니다. `scripts/workflow_contract.py`가 출력과 그 출력을 쓰는 줄을 모두 나열해 검사합니다.
 - admission policy 두 개가 `app-delivery` namespace에 남은 경우를 거부합니다.
-  - `app-delivery-arguments`는 Workflow 생성을 검사합니다. `spec`에는 `workflowTemplateRef`와 `arguments`만 둘 수 있습니다. Agent Runway와 CronWorkflow `env-cleanup`이 만드는 형식입니다. `workflowTemplateRef.clusterScope: true`(ClusterWorkflowTemplate 참조)는 거부합니다. parameter는 값을 직접 주고 `valueFrom`을 쓰지 않으며, `arguments.artifacts`는 비어 있어야 합니다. parameter의 이름·값·`default`·`enum`에 `{{`가 있으면 거부합니다. 인코딩 이전 JSON은 `}}`로 끝날 수 있으므로 `}}`만 있는 값은 허용합니다.
+  - `app-delivery-arguments`는 Workflow 생성을 검사합니다. `spec`에는 `workflowTemplateRef`와 `arguments`만 둘 수 있습니다. Agent Runway와 CronWorkflow `env-cleanup`이 만드는 형식입니다. `workflowTemplateRef.clusterScope: true`(ClusterWorkflowTemplate 참조)는 거부합니다. parameter는 값을 직접 주고 `valueFrom`을 쓰지 않으며, `arguments.artifacts`는 비어 있어야 합니다. parameter의 이름·값·`default`·`enum`에 `{{`가 있으면 거부합니다. `}}`만으로는 치환이 시작되지 않으므로 `}}`만 있는 값은 허용합니다. 이름이 `runtime`·`application`·`artifact`·`target`인 parameter(0.107.0 이전 Agent Runway의 평문 형식)도 거부합니다.
   - `app-delivery-task-results`는 task result 생성·수정을 검사합니다. 출력 parameter·`result`·`exitCode`에 `{{`나 `}}`가 있으면 거부합니다. `when` 식이 비교하는 출력은 정해진 값만 허용합니다. `test`·`live`는 `true`·`false`, `kind`는 `container`·`artifact`입니다. 값이 없는 출력은 단계가 실패해 쓰지 못한 것이므로 허용합니다. 출력 artifact는 허용하지 않습니다.
   - 두 정책은 cluster 범위 객체이므로 argocd-env-addons `charts/argo-cd`의 AppProject `delivery`가 이 이름만 허용합니다.
 

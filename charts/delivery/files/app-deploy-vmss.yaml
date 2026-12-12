@@ -30,27 +30,17 @@ spec:
       - name: deployment
       - name: project
       - name: environment
-      # Agent Runway sends the artifact, the application and the target JSON as <name>-b64, each
-      # base64-encoded: an install script or a Variable may hold braces, and the controller evaluates double-brace text in
-      # the parameter values it substitutes; base64 has none. target.sh decodes them. The plain parameters are the form of
-      # the Agent Runway releases before the encoded one. Remove them when no such release submits deployments.
+      # Agent Runway sends the artifact, the application and the target JSON base64-encoded: an install script or a
+      # Variable may hold braces, and the controller evaluates double-brace text in the parameter values it substitutes;
+      # base64 has none. target.sh decodes them.
       # Native file identity: format, URL, SHA-256 and size.
-      - name: artifact
-        value: ""
       - name: artifact-b64
-        value: ""
-      - name: application
-        value: ""
       - name: application-b64
-        value: ""
       - name: host
       # The Target without secrets (JSON): kind azure-vmss, name (the Variables' scope), tenantId, subscriptionId,
       # location, deployClientId, keyVault, artifactStorage, resourceGroup, subnetId, dnsZoneId, frontDoorProfileId,
       # javaRuntime; optional installScript (runs on each instance before the app).
-      - name: target
-        value: ""
       - name: target-b64
-        value: ""
   templates:
     - name: deployment
       dag:
@@ -96,10 +86,7 @@ spec:
           - &id001 {name: PROJECT, value: "{{workflow.parameters.project}}"}
           - &id002 {name: ENVIRONMENT, value: "{{workflow.parameters.environment}}"}
           - &id003 {name: DEPLOYMENT, value: "{{workflow.parameters.deployment}}"}
-          - &id004 {name: ARTIFACT, value: "{{workflow.parameters.artifact}}"}
-          - &id005 {name: APPLICATION, value: "{{workflow.parameters.application}}"}
           - &id006 {name: HOST, value: "{{workflow.parameters.host}}"}
-          - &id007 {name: TARGET, value: "{{workflow.parameters.target}}"}
           - &artifact_b64 {name: ARTIFACT_B64, value: "{{workflow.parameters.artifact-b64}}"}
           - &application_b64 {name: APPLICATION_B64, value: "{{workflow.parameters.application-b64}}"}
           - &target_b64 {name: TARGET_B64, value: "{{workflow.parameters.target-b64}}"}
@@ -185,10 +172,7 @@ spec:
           - *id001
           - *id002
           - *id003
-          - *id004
-          - *id005
           - *id006
-          - *id007
           - *artifact_b64
           - *application_b64
           - *target_b64
