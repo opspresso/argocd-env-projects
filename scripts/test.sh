@@ -640,6 +640,11 @@ numeric_ids=$(helm template ci charts/ci "${numeric_set[@]}" --set-json githubAp
 same "App IDs given as YAML numbers render as decimal strings" "6177705 191902836" "$numeric_ids"
 fails "an App ID that is not a positive integer is refused" "githubApp.id must be a positive integer" \
   helm template ci charts/ci "${ci_set[@]}" --set-string githubApp.id=12a
+# int64 truncates a fraction and saturates past 2^63; neither may pass as another ID.
+fails "an App ID with a fraction is refused, not truncated" "githubApp.id must be a positive integer" \
+  helm template ci charts/ci "${numeric_set[@]}" --set-json githubApp.id=6177705.5 --set-json githubApp.installationId=191902836
+fails "an App ID past int64 is refused, not saturated" "githubApp.installationId must be a positive integer" \
+  helm template ci charts/ci "${numeric_set[@]}" --set-json githubApp.id=6177705 --set-json githubApp.installationId=1e20
 fails "the release publishes to the ECR repository agent-forge only" "release.registry must be" \
   helm template ci charts/ci "${ci_set[@]}" --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
 fails "the release has no publish mode yet" "release.mode must be off or dry" \

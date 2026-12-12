@@ -6,7 +6,10 @@ writes as 6.177705e+06; GitHub refuses that ID in the JWT and the token URL. */}
 {{- $appIds := dict }}
 {{- range $key := list "id" "installationId" }}
 {{- $value := index $.Values.githubApp $key }}
-{{- if kindIs "float64" $value }}{{ $value = int64 $value }}{{ end }}
+{{- if kindIs "float64" $value }}
+{{- if ne (float64 (int64 $value)) $value }}{{ fail (printf "githubApp.%s must be a positive integer, not %v" $key $value) }}{{ end }}
+{{- $value = int64 $value }}
+{{- end }}
 {{- if not (regexMatch "^[1-9][0-9]*$" (toString $value)) }}{{ fail (printf "githubApp.%s must be a positive integer, not %v" $key $value) }}{{ end }}
 {{- $_ := set $appIds $key (toString $value) }}
 {{- end }}
