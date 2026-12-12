@@ -175,7 +175,9 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   exact `ci.opspresso.com/` labels, takes the newest verify Workflow of the commit, and maps its phase to a fixed state and description
   (never `status.message`); the link uses only the checked namespace and name. Its `post` container alone mounts the App key
   (`secretReaders` of policy `agent-release-pods`) and posts with a one-repository `statuses: write` token that it revokes at the end.
-  `scripts/test.sh` runs both containers with stubs. No account but `ci-sensor` may create, update or patch a Workflow in a verify
+  A container with the App key is an init container (`post`, and `propose` below), and the main container of its Pod runs `true`
+  without a volume: Argo 4.1.6 copies the volume mounts of the main container, not those of init containers, into the wait
+  container (`addOutputArtifactsVolumes`). `scripts/test.sh` runs both containers with stubs. No account but `ci-sensor` may create, update or patch a Workflow in a verify
   namespace, and `ci-sensor` only creates (`scripts/ci_contract.py`).
   `files/github_app.py` (ConfigMap `ci-github-app`, mounted at `/opt/ci`) holds the App calls of both App Workflows.
 - CronWorkflow `agent-forge-sandbox-pins` (with the App, daily, `concurrencyPolicy: Forbid`) runs WorkflowTemplate

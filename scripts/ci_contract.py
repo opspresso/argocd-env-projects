@@ -388,7 +388,7 @@ for (ns, name), template in templates.items():
             check(f"{name}/{t['name']}: the {account} token reaches each container but checkout, read-only at {TOKEN_PATH}, "
                   f"from the projected volume {TOKEN_VOLUME['name']} only",
                   projecting(t) == {TOKEN_VOLUME["name"]} and TOKEN_VOLUME in t["volumes"]
-                  and all(found == ([] if c.startswith("checkout") or (kind == "status" and c == "main") else [TOKEN_MOUNT])
+                  and all(found == ([] if c.startswith("checkout") or (kind == "status" and c in ("post", "main")) else [TOKEN_MOUNT])
                           for c, found in mounts.items()))
         else:
             check(f"{name}/{t['name']}: mounts no ServiceAccount token", not projects_token(t))
@@ -454,12 +454,16 @@ for (ns, name), template in templates.items():
               spec.get("synchronization") == {"mutexes": [{"name": "ci-status-{{workflow.parameters.sha}}"}]})
         check(f"{name}: one step, and no step output", [t["name"] for t in spec["templates"]] == ["post"]
               and "{{tasks." not in json.dumps(spec) and not any(t.get("outputs") for t in spec["templates"]))
+        # Argo 4.1.6 copies the volume mounts of the main container into the wait container (workflowpod.go
+        # addOutputArtifactsVolumes), not those of init containers: a credential goes to an init container only.
         post = spec["templates"][0]
         app_volumes = [v["name"] for v in post.get("volumes", []) if v.get("secret", {}).get("secretName") == "release-github-app"]
         mounting = lambda volume: [c["name"] for c in containers(post) for m in c.get("volumeMounts", []) if m["name"] == volume]
-        check(f"{name}: the App key reaches the post container only, and the API token the read container only",
-              [c["name"] for c in containers(post)] == ["read", "main"] and len(app_volumes) == 1
-              and mounting(app_volumes[0]) == ["main"] and mounting(TOKEN_VOLUME["name"]) == ["read"])
+        check(f"{name}: the App key reaches the post init container only, the API token the read init container only, and the "
+              "main container, whose mounts Argo copies into the wait container, mounts nothing",
+              [c["name"] for c in containers(post)] == ["read", "post", "main"] and len(app_volumes) == 1
+              and mounting(app_volumes[0]) == ["post"] and mounting(TOKEN_VOLUME["name"]) == ["read"]
+              and not post["container"].get("volumeMounts"))
     elif kind == "pins":
         steps_by_name = {t["name"]: t for t in spec["templates"] if "container" in t}
         check(f"{name}: kept 7 days after success and 14 days after failure",
@@ -479,11 +483,14 @@ for (ns, name), template in templates.items():
         app_volumes = [v["name"] for v in propose.get("volumes", []) if v.get("secret", {}).get("secretName") == "release-github-app"]
         claim_mounts = lambda t: sorted((m["name"], bool(m.get("readOnly"))) for c in containers(t) for m in c.get("volumeMounts", [])
                                         if m["name"] in ("source", "pins"))
-        check(f"{name}: the App key reaches the propose container only",
-              [c["name"] for c in containers(propose)] == ["main"] and len(app_volumes) == 1
+        check(f"{name}: the App key reaches the propose init container only, and the main container, whose mounts Argo copies "
+              "into the wait container, mounts nothing",
+              [c["name"] for c in containers(propose)] == ["propose", "main"] and len(app_volumes) == 1
               and [t["name"] for t in spec["templates"] for v in t.get("volumes", [])
                    if v.get("secret", {}).get("secretName") == "release-github-app"] == ["propose"]
-              and [m["name"] for m in propose["container"]["volumeMounts"]].count(app_volumes[0]) == 1)
+              and [m["name"] for c in containers(propose) for m in c.get("volumeMounts", [])].count(app_volumes[0]) == 1
+              and [m["name"] for m in propose["initContainers"][0].get("volumeMounts", [])].count(app_volumes[0]) == 1
+              and not propose["container"].get("volumeMounts"))
         check(f"{name}: update reads the source and writes the pins; propose only reads both",
               claim_mounts(steps_by_name.get("update", {})) == [("pins", False), ("source", True)]
               and claim_mounts(propose) == [("pins", True), ("source", True)])

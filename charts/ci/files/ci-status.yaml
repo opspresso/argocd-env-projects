@@ -4,10 +4,14 @@
 # description comes from a fixed text for each state and the link from the checked namespace and name: no text that a
 # Workflow step can write reaches GitHub.
 #
-# Credentials: ci-status reads Workflows in the verify namespaces (volume kube-api, read container only) and is the only
-# account that mounts the GitHub App key (post container only; admission policy agent-release-pods). The post container
-# gets an installation token for one repository with statuses: write, and revokes it when it ends. Nothing here reads a
-# step output: a build node of this namespace can write task results.
+# Credentials: ci-status reads Workflows in the verify namespaces (volume kube-api, read container only) and mounts the
+# GitHub App key (post container only; admission policy agent-release-pods). The post container gets an installation
+# token for one repository with statuses: write, and revokes it when it ends. Nothing here reads a step output: a build
+# node of this namespace can write task results.
+#
+# read and post are init containers. Argo 4.1.6 copies the volume mounts of the main container into its wait container
+# (workflowpod.go addOutputArtifactsVolumes), and not those of init containers. The main container runs true and mounts
+# no volume, so the App key reaches the post container only.
 apiVersion: argoproj.io/v1alpha1
 kind: WorkflowTemplate
 metadata:
@@ -147,30 +151,38 @@ spec:
           volumeMounts:
             - {name: work, mountPath: /work}
             - {name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
-      # Posts /work/status.json with a token for that repository only (github_app.py, ConfigMap ci-github-app).
-      container:
-        image: python:3.13.18-trixie
-        command: [python3, -I, -c]
-        args:
-          - |
-            import json, sys
-            sys.path.insert(0, "/opt/ci")
-            import github_app
+        # Posts /work/status.json with a token for that repository only (github_app.py, ConfigMap ci-github-app).
+        - name: post
+          image: &python python:3.13.18-trixie
+          command: [python3, -I, -c]
+          args:
+            - |
+              import json, sys
+              sys.path.insert(0, "/opt/ci")
+              import github_app
 
-            status = json.load(open("/work/status.json"))
-            owner, name = status["repository"].split("/")
-            with github_app.token(name, {"statuses": "write"}) as token:
-                body = {"state": status["state"], "context": "argo/verify", "description": status["description"]}
-                if status["target_url"]:
-                    body["target_url"] = status["target_url"]
-                github_app.call("POST", f"/repos/{owner}/{name}/statuses/{status['sha']}", f"Bearer {token}", body)
-                print(f"{status['repository']}@{status['sha']}: argo/verify {status['state']}")
-        env:
-          - {name: GITHUB_APP_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: id}}}
-          - {name: GITHUB_APP_INSTALLATION_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: installation-id}}}
+              status = json.load(open("/work/status.json"))
+              owner, name = status["repository"].split("/")
+              with github_app.token(name, {"statuses": "write"}) as token:
+                  body = {"state": status["state"], "context": "argo/verify", "description": status["description"]}
+                  if status["target_url"]:
+                      body["target_url"] = status["target_url"]
+                  github_app.call("POST", f"/repos/{owner}/{name}/statuses/{status['sha']}", f"Bearer {token}", body)
+                  print(f"{status['repository']}@{status['sha']}: argo/verify {status['state']}")
+          env:
+            - {name: GITHUB_APP_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: id}}}
+            - {name: GITHUB_APP_INSTALLATION_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: installation-id}}}
+          securityContext: *unprivileged
+          resources: *small
+          volumeMounts:
+            - {name: work, mountPath: /work, readOnly: true}
+            - {name: github-app, mountPath: /github-app, readOnly: true}
+            - {name: github-app-lib, mountPath: /opt/ci, readOnly: true}
+      # No volume: Argo copies the mounts of this container into the wait container.
+      container:
+        image: *python
+        command: ["true"]
         securityContext: *unprivileged
-        resources: *small
-        volumeMounts:
-          - {name: work, mountPath: /work, readOnly: true}
-          - {name: github-app, mountPath: /github-app, readOnly: true}
-          - {name: github-app-lib, mountPath: /opt/ci, readOnly: true}
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}

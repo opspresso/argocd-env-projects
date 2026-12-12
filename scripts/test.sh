@@ -736,16 +736,25 @@ for d in (d for d in docs if d["kind"] == "WorkflowTemplate"):
             exec(sys.argv[2])
 print(yaml.safe_dump_all(docs, sort_keys=False))' "$1" "$2" <<<"$ci"
 }
-contract_refuses "the API token in the container with the App key" "the App key reaches the post container only" \
-  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"].append(dict(t["initContainers"][0]["volumeMounts"][1]))')"
+contract_refuses "the API token in the container with the App key" "the App key reaches the post init container only" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["initContainers"][1]["volumeMounts"].append(dict(t["initContainers"][0]["volumeMounts"][1]))')"
+# Argo copies the mounts of the main container into the wait container: the App key stays in an init container.
+contract_refuses "the App key in the status main container, which the wait container copies" "the App key reaches the post init container only" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"] = [{"name": "github-app", "mountPath": "/github-app", "readOnly": True}]')"
+contract_refuses "a status main container with a volume, which the wait container copies" "and the main container, whose mounts Argo copies" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"] = [{"name": "work", "mountPath": "/work", "readOnly": True}]')"
 contract_refuses "a status run without its commit mutex" "one Workflow per commit at a time" \
   "$(change_steps 'd["metadata"]["name"] == "ci-status"' 'd["spec"].pop("synchronization")')"
 pins_step() { change_steps "d[\"metadata\"][\"name\"] == \"agent-forge-sandbox-pins\" and t[\"name\"] == \"$1\"" "$2"; }
 contract_refuses "the deploy key in the pins update" "with emptyDir and claim volumes only" \
   "$(pins_step update 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
-contract_refuses "the App key in the pins fetch" "the App key reaches the propose container only" \
+contract_refuses "the App key in the pins fetch" "the App key reaches the propose init container only" \
   "$(pins_step fetch 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}})')"
 contract_refuses "a pins propose that may run on a CI node" "runs only on NodePool core-2c" "$(pins_step propose 't.pop("affinity")')"
+contract_refuses "the App key in the pins main container, which the wait container copies" "the App key reaches the propose init container only" \
+  "$(pins_step propose 't["container"]["volumeMounts"] = [t["initContainers"][0]["volumeMounts"].pop(3)]')"
+contract_refuses "a pins main container with a volume, which the wait container copies" "and the main container, whose mounts Argo copies" \
+  "$(pins_step propose 't["container"]["volumeMounts"] = [{"name": "work", "mountPath": "/work"}]')"
 contract_refuses "a pins update that can change the source" "update reads the source and writes the pins" \
   "$(pins_step update 't["container"]["volumeMounts"][1].pop("readOnly")')"
 contract_refuses "the checkout key for the build too" "goes to the ServiceAccounts that need it" \
@@ -958,7 +967,7 @@ esac
 STUB
 chmod +x "$status_dir/bin/kubectl"
 status_read=$(yq '.spec.templates[0].initContainers[0].args[0]' charts/ci/files/ci-status.yaml)
-status_post=$(yq '.spec.templates[0].container.args[0]' charts/ci/files/ci-status.yaml)
+status_post=$(yq '.spec.templates[0].initContainers[] | select(.name == "post") | .args[0]' charts/ci/files/ci-status.yaml)
 SHA_A=1111111111111111111111111111111111111111
 # verify <name> <created> <phase> [jq change]: a verify Workflow of $SHA_A in agent-ci-docker, made from the fixture.
 verify() {
@@ -1190,8 +1199,8 @@ print(server.server_port, flush=True)
 server.serve_forever()
 STUB
 openssl genrsa -out "$pins_dir/key" 2048 2>/dev/null
-pins_propose=$(yq 'select(.kind == "WorkflowTemplate") | .spec.templates[] | select(.name == "propose") | .container.args[0]' \
-  charts/ci/files/agent-forge-sandbox-pins.yaml)
+pins_propose=$(yq 'select(.kind == "WorkflowTemplate") | .spec.templates[] | select(.name == "propose")
+  | .initContainers[] | select(.name == "propose") | .args[0]' charts/ci/files/agent-forge-sandbox-pins.yaml)
 PERSON="Person <person@example.invalid>"
 ACTIONS="github-actions[bot] <41898283+github-actions[bot]@users.noreply.github.com>"
 APP_BOT="agent-ci[bot] <99+agent-ci[bot]@users.noreply.github.com>"

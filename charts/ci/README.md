@@ -237,7 +237,8 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
     kubelet은 자기 노드의 pool label은 바꿀 수 있지만 taint는 바꿀 수 없습니다. 그래서 taint가 있는 NodePool의 노드는 label을 바꿔도 자격 증명을 가진 Pod를 받지 못합니다.
   - 남은 위험: `general`에는 taint가 없습니다. `general` 노드의 root는 자기 노드의 label을 `karpenter.sh/nodepool=core-2c`로 바꿔 자격 증명을 가진 Pod를 받을 수 있습니다.
     막으려면 kubelet이 쓸 수 없는 label(`node-restriction.kubernetes.io/` 접두사)을 `core-2c`에 두고 그 label을 고르게 해야 합니다. 이 변경은 `core-2c` 노드를 교체합니다.
-  - 자격 증명을 가진 step은 request를 작게 둡니다. Pod 실효 request(Argo `wait` container 10m/64Mi 포함)는 `gate`·`propose` 60m/192Mi, `post`·`fetch` 60m/128Mi입니다.
+  - 자격 증명을 가진 step은 request를 작게 둡니다. Pod 실효 request(Argo `wait` container 10m/64Mi 포함)는 `gate` 60m/192Mi, `fetch` 60m/128Mi, `propose` 50m/128Mi, `post` 50m/96Mi입니다.
+    `propose`와 `post`는 init container에서 실행하므로, Pod 실효 request는 init container의 request와 main(10m/32Mi)·`wait` container의 합 중 큰 값입니다.
     `gate`의 memory request는 128Mi(limit 1Gi)이며 첫 dry 실행에서 실제 사용량을 잽니다.
     `core-2c`는 m7g.large이고, 작성 시점의 여유는 약 850m CPU와 1.4Gi memory입니다. NodePool `limits.nodes: 2`이므로 노드가 가득 차면 Karpenter가 두 번째 노드를 만듭니다.
     그 노드는 on-demand이고 `consolidateAfter: Never`이므로 남습니다. 두 노드가 모두 차면 Pod는 자리가 날 때까지 `Pending`으로 기다립니다.
@@ -377,6 +378,9 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
 - `post` container만 App 개인 키(`release-github-app`)를 mount하고, `read` container만 Kubernetes token(`kube-api`)을 mount합니다.
   `post`는 App JWT(5분)로 그 저장소 하나에 `statuses: write`만 가진 installation token을 받고, 게시한 뒤 실패해도 token을 폐기합니다.
   key와 token은 명령줄 인자와 로그에 나오지 않습니다.
+- `read`와 `post`는 init container입니다. main container는 `true`만 실행하고 volume을 mount하지 않습니다.
+  Argo 4.1.6은 main container의 volume mount를 Argo `wait` container에 복사하지만(`addOutputArtifactsVolumes`), init container의 mount는 복사하지 않습니다.
+  그래서 App 키는 `wait` container에 가지 않습니다. 로그는 init container `read`·`post`에 있습니다.
 - `post`(App 키)는 `core-2c`에서만, EventSource와 Sensor는 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
   admission policy `agent-release-pods`는 App 개인 키를 `ci-status`에만 허용합니다.
 
