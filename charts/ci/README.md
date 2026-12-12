@@ -444,10 +444,10 @@ required check는 통과하지 않으므로 merge는 막힙니다(fail-closed).
 
 - EventSource가 멈춰 있는 동안 만들어진 verify Workflow: 그 Workflow의 `pending`은 게시되지 않습니다(시작 이벤트는 `afterStart: true`).
   결과는 게시됩니다. 완료 이벤트는 `afterStart: false`라서, EventSource가 시작할 때 남아 있는 완료된 verify Workflow마다
-  이벤트를 하나씩 다시 보냅니다. Workflow `ci-status`는 끝난 지 6시간이 안 된 verify Workflow만 게시하고, 더 오래된 것은
-  아무것도 하지 않습니다. verify Workflow는 성공하면 7일, 실패하면 14일 남으므로, 오래된 commit은 남은 Workflow가 마지막 게시
-  때와 다를 수 있기 때문입니다. 그래서 EventSource가 6시간 넘게 멈춰 있었으면 그동안 끝난 결과는 게시되지 않습니다.
-  재시작마다 남아 있는 verify Workflow 수만큼(수십 개) Workflow `ci-status`가 생기고, 대부분 바로 끝납니다.
+  이벤트를 하나씩 다시 보냅니다. 끝난 지 6시간이 넘은 verify Workflow이면 Workflow `ci-status`는 그 commit에 최종 `argo/verify`
+  상태(success·failure·error)가 없을 때만, 즉 상태가 없거나 `pending`일 때만 게시합니다. verify Workflow는 성공하면 7일, 실패하면
+  14일 남으므로, 오래된 commit은 남은 Workflow가 마지막 게시 때와 다를 수 있습니다. 그래서 최종 상태는 바꾸지 않습니다.
+  재시작마다 남아 있는 verify Workflow 수만큼(수십 개) Workflow `ci-status`가 생기고, 오래된 것은 상태만 확인하고 끝납니다.
   재시작을 줄이려고 EventSource는 `core-2c`(on-demand, consolidation 없음)를 우선 사용합니다.
 - EventBus가 이벤트를 받지 못한 경우: EventSource는 게시를 다섯 번(1초 간격) 시도한 뒤 이벤트를 버립니다. JetStream은 replica 셋 중
   둘이 있어야 동작하므로, replica는 노드마다 하나씩만 둡니다(required anti-affinity). 노드 하나를 잃어도 동작합니다.
@@ -457,6 +457,8 @@ required check는 통과하지 않으므로 merge는 막힙니다(fail-closed).
 
 복구: verify Workflow를 같은 arguments로 다시 실행하거나, 다음 명령으로 상태를 다시 게시합니다. Workflow `ci-status`는 그 commit의
 verify Workflow를 다시 읽고, `event`·`base` 묶음마다 최신 Workflow 중 가장 나쁜 결과를 게시합니다.
+지정한 verify Workflow가 끝난 지 6시간이 넘었으면, 상태가 없거나 `pending`일 때만 게시합니다. 이미 success·failure·error이면 바꾸지 않고
+`post` 로그에 `argo/verify stays <상태>`를 남깁니다. 오래된 commit의 최종 상태를 바꾸려면 verify Workflow를 `argo resubmit`으로 다시 실행합니다.
 
 ```bash
 # verify Workflow 찾기

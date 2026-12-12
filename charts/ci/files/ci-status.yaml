@@ -117,14 +117,14 @@ spec:
                   == {"ci.opspresso.com/repo": $name, "ci.opspresso.com/pipeline": "verify", "ci.opspresso.com/sha": $sha})'
               jq -e --arg repositories "$REPOSITORIES" --arg namespace "$NAMESPACE" --arg sha "$SHA" "$CHECK" \
                 /tmp/workflow.json > /dev/null || { echo "$NAMESPACE/$NAME is not a verify Workflow of $SHA"; exit 1; }
-              # At its start the EventSource sends every kept completed verify Workflow again. Only one that finished in the
-              # last 6 hours is posted: for an older commit the kept Workflows can differ from the ones of its last post
-              # (kept 7 days after success, 14 after failure), so its status stays as posted.
+              # At its start the EventSource sends every kept completed verify Workflow again. For one that finished over
+              # 6 hours ago, post sets the status only when the commit has no final argo/verify status (none, or pending):
+              # the kept Workflows of an old commit can differ from the ones of its last post (kept 7 days after success,
+              # 14 after failure), so a final status stays.
               age=$(jq -r '.status.finishedAt // empty | now - fromdateiso8601 | floor' /tmp/workflow.json)
               if [ -n "$age" ] && [ "$age" -gt 21600 ]; then
-                echo "$NAMESPACE/$NAME finished ${age}s ago: its status stays as posted"
-                : > /work/skip
-                exit 0
+                echo "$NAMESPACE/$NAME finished ${age}s ago: posted only if the commit has no final status"
+                : > /work/late
               fi
               name=$(jq -r '.spec.arguments.parameters[] | select(.name == "repo") | .value | split("/") | last' /tmp/workflow.json)
               kubectl get workflows.argoproj.io --namespace="$NAMESPACE" --output=json \
@@ -176,17 +176,21 @@ spec:
               sys.path.insert(0, "/opt/ci")
               import github_app
 
-              if os.path.exists("/work/skip"):
-                  print("an old verify Workflow sent again: nothing to post")
-                  sys.exit(0)
               status = json.load(open("/work/status.json"))
               owner, name = status["repository"].split("/")
               with github_app.token(name, {"statuses": "write"}) as token:
-                  body = {"state": status["state"], "context": "argo/verify", "description": status["description"]}
-                  if status["target_url"]:
-                      body["target_url"] = status["target_url"]
-                  github_app.call("POST", f"/repos/{owner}/{name}/statuses/{status['sha']}", f"Bearer {token}", body)
-                  print(f"{status['repository']}@{status['sha']}: argo/verify {status['state']}")
+                  current = None
+                  if os.path.exists("/work/late"):
+                      combined = github_app.call("GET", f"/repos/{owner}/{name}/commits/{status['sha']}/status", f"Bearer {token}")
+                      current = next((s["state"] for s in combined["statuses"] if s["context"] == "argo/verify"), None)
+                  if current not in (None, "pending"):
+                      print(f"{status['repository']}@{status['sha']}: argo/verify stays {current} (an old verify Workflow)")
+                  else:
+                      body = {"state": status["state"], "context": "argo/verify", "description": status["description"]}
+                      if status["target_url"]:
+                          body["target_url"] = status["target_url"]
+                      github_app.call("POST", f"/repos/{owner}/{name}/statuses/{status['sha']}", f"Bearer {token}", body)
+                      print(f"{status['repository']}@{status['sha']}: argo/verify {status['state']}")
           env:
             - {name: GITHUB_APP_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: id}}}
             - {name: GITHUB_APP_INSTALLATION_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: installation-id}}}
