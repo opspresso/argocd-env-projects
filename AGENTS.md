@@ -185,7 +185,9 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   (`ci-release-build` on `ci-release`) runs `pnpm update-sandbox` and writes the pin files and its report to claim `pins`; `propose`
   (`ci-release-propose`, the App key, on `core-2c`) runs no repository code. Both claims were on a `ci-release` node, so
   `propose` checks that the base commit is on main through the API and reads only fixed files that are regular, at most 1 MiB and
-  UTF-8. It never drops a person's commit on the bump branch (`git push --force-with-lease`, and no change when a commit is not a bot's).
+  UTF-8 (opened with `O_NONBLOCK`, so a FIFO is refused at once). It never drops a person's commit on the bump branch
+  (`git push --force-with-lease`); when a commit there is not a bot's, the run changes nothing and fails, so the Workflow shows
+  it until a person merges the pull request or deletes the branch.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

@@ -202,8 +202,9 @@ spec:
             name: ci-github-app
             items: [{key: github_app.py, path: github_app.py}]
       initContainers:
-        # The bump pull request: pushed with --force-with-lease, so a commit that a person adds is never dropped, and
-        # left alone when the bump branch holds a commit that is not a bot's.
+        # The bump pull request: pushed with --force-with-lease, so a commit that a person adds is never dropped. When
+        # the bump branch holds a commit that is not a bot's, the run changes nothing and fails, so the Workflow shows it
+        # until a person resolves the branch. Its last log lines become the step message: podGC deletes the Pod.
         - name: propose
           image: &python python:3.13.18-trixie
           command: [python3, -I, -c]
@@ -223,14 +224,16 @@ spec:
 
 
               def handoff(path):
-                  """A file of a claim that a ci-release node had: a regular file (no symlink), 1 MiB at most, UTF-8."""
+                  """A file of a claim that a ci-release node had: a regular file (no symlink), 1 MiB at most, UTF-8.
+                  O_NONBLOCK: a FIFO opens at once and is refused below, instead of blocking until the deadline."""
                   try:
-                      fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                      fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                   except OSError as error:
                       sys.exit(f"{path}: {error.strerror}")
+                  # Before fdopen, which raises its own error for a directory.
+                  if not stat.S_ISREG(os.fstat(fd).st_mode):
+                      sys.exit(f"{path} is not a regular file")
                   with os.fdopen(fd, "rb") as f:
-                      if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                          sys.exit(f"{path} is not a regular file")
                       data = f.read(LIMIT + 1)
                   if len(data) > LIMIT:
                       sys.exit(f"{path} is larger than {LIMIT} bytes")
@@ -265,9 +268,9 @@ spec:
                       authors = {f"{c['commit']['author']['name']} <{c['commit']['author']['email']}>" for c in commits}
                       if authors - bots:
                           # Merge commits, such as one from the "Update branch" button, count too: their author is a person.
-                          print(f"warning: {BRANCH} has commits that no bot authored: {', '.join(sorted(authors - bots))}. "
-                                "This run does not push to, close, edit or open its pull request.")
-                          sys.exit(0)
+                          sys.exit(f"{BRANCH} has commits that no bot authored: {', '.join(sorted(authors - bots))}. This run "
+                                   "does not push to, close, edit or open its pull request. Merge the pull request or delete "
+                                   "the branch; the next run then proposes the pins again.")
                   pulls = api("GET", f"/pulls?head={OWNER}:{urllib.parse.quote(BRANCH)}&state=open")
                   if not changed:
                       for pull in pulls:
@@ -324,6 +327,7 @@ spec:
           env:
             - {name: GITHUB_APP_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: id}}}
             - {name: GITHUB_APP_INSTALLATION_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: installation-id}}}
+          terminationMessagePolicy: FallbackToLogsOnError
           securityContext: *unprivileged
           resources:
             requests: {cpu: 50m, memory: 128Mi}

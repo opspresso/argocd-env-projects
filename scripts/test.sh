@@ -1107,6 +1107,8 @@ rm -rf "$status_dir"
 
 # The propose step of agent-forge-sandbox-pins against a GitHub stub that serves a local bare repository (REST and git).
 # Each case starts from main (the pins of $PIN_OLD) with the bump branch and the open pull requests that it names.
+# With RACE set to a file name, a person pushes a commit to the bump branch right after propose reads the branch, once,
+# and the stub writes that commit to the file.
 pins_dir=$(mktemp -d)
 mkdir -p "$pins_dir/lib"
 cat > "$pins_dir/github.py" <<'STUB'
@@ -1170,7 +1172,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             shown = git("show", f"{ref}:{path[len('/contents/'):]}")
             return self.respond(200, raw=shown.stdout) if shown.returncode == 0 else self.respond(404, {"message": "Not Found"})
         if self.command == "GET" and path.startswith("/git/ref/heads/"):
-            sha = commit("refs/heads/" + path[len("/git/ref/heads/"):])
+            ref = "refs/heads/" + path[len("/git/ref/heads/"):]
+            sha = commit(ref)
+            if sha and os.environ.get("RACE") and not os.path.exists(os.environ["RACE"]):
+                person = dict(os.environ, GIT_AUTHOR_NAME="Person", GIT_AUTHOR_EMAIL="person@example.invalid",
+                              GIT_COMMITTER_NAME="Person", GIT_COMMITTER_EMAIL="person@example.invalid")
+                fix = subprocess.run(["git", "-C", REPO, "commit-tree", f"{sha}^{{tree}}", "-p", sha, "-m", "fix"],
+                                     env=person, capture_output=True, text=True, check=True).stdout.strip()
+                git("update-ref", ref, fix, sha)
+                with open(os.environ["RACE"], "w") as f:
+                    f.write(fix)
             return self.respond(200, {"object": {"sha": sha}}) if sha else self.respond(404, {"message": "Not Found"})
         if self.command == "DELETE" and path.startswith("/git/refs/heads/"):
             git("update-ref", "-d", "refs/heads/" + path[len("/git/refs/heads/"):])
@@ -1226,12 +1237,14 @@ pins_repo() {
   git -C "$pins_dir/origin.git" rev-parse main
 }
 # pins_run <base commit> <open pull requests as JSON>: runs propose on the files in $pins_dir/run, which the case made.
+# A run that does not end in 60 seconds (a handoff file that blocks) is stopped and fails.
 pins_run() {
   local run="$pins_dir/run" port pid code
   rm -f "$pins_dir/requests" "$pins_dir/port" "$pins_dir/out"; rm -rf "$run/work"; mkdir -p "$run/work"
   printf '%s\n' "$1" > "$run/source/commit"
   printf '{"pulls": %s}' "$2" > "$pins_dir/state"
-  REPO="$pins_dir/origin.git" STATE="$pins_dir/state" REQUESTS="$pins_dir/requests" python3 -I "$pins_dir/github.py" > "$pins_dir/port" & pid=$!
+  RACE="${RACE:-}" REPO="$pins_dir/origin.git" STATE="$pins_dir/state" REQUESTS="$pins_dir/requests" \
+    python3 -I "$pins_dir/github.py" > "$pins_dir/port" & pid=$!
   until [ -s "$pins_dir/port" ]; do sleep 0.1; done
   port=$(cat "$pins_dir/port")
   sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$pins_dir/key|" charts/ci/files/github_app.py > "$pins_dir/lib/github_app.py"
@@ -1239,7 +1252,9 @@ pins_run() {
   sed -e 's|/opt/ci|@lib@|; s|/source/|@run@/source/|g; s|/pins/|@run@/pins/|g; s|/work/|@run@/work/|g' \
     -e "s|https://github.com/opspresso/agent-forge.git|file://$pins_dir/origin.git|; s|@lib@|$pins_dir/lib|; s|@run@|$run|g" \
     <<<"$pins_propose" > "$pins_dir/propose.py"
-  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I -B "$pins_dir/propose.py" > "$pins_dir/out" 2>&1; code=$?
+  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 perl -e 'alarm shift; exec @ARGV' 60 \
+    python3 -I -B "$pins_dir/propose.py" > "$pins_dir/out" 2>&1; code=$?
+  [ "$code" -ne 142 ] || echo "propose did not end in 60 seconds" >> "$pins_dir/out"
   kill "$pid"; wait "$pid" 2>/dev/null || true
   return $code
 }
@@ -1278,12 +1293,29 @@ pins_files 'FROM node:1'
 pins_run "$main" '[{"number": 7, "state": "open"}]' || true
 pins_ok "propose closes the pull request and deletes the branch when main is current" "$([ "$(branch)" = none ] \
   && jq -e '.pulls[0].state == "closed"' "$pins_dir/state" > /dev/null && grep -q '"/repos/opspresso/agent-forge/issues/7/comments"' "$pins_dir/requests" && echo true)"
+# A person's commit on the bump branch: the run changes nothing and fails, so the Workflow shows it until the branch
+# is resolved.
 main=$(pins_repo "$PERSON" 'FROM node:3')
 before=$(branch); pins_files 'FROM node:2'
-pins_run "$main" '[{"number": 7, "state": "open", "body": "mine"}]' || true
-pins_ok "propose leaves a bump branch with a person's commit alone" "$([ "$(branch)" = "$before" ] \
-  && jq -e '.pulls[0] == {"number": 7, "state": "open", "body": "mine"}' "$pins_dir/state" > /dev/null \
-  && ! grep -qE '"method": "(POST|PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" && echo true)"
+if pins_run "$main" '[{"number": 7, "state": "open", "body": "mine"}]'; then
+  fail "propose fails and leaves a bump branch with a person's commit alone (it succeeded: $(cat "$pins_dir/out"))"
+else
+  pins_ok "propose fails and leaves a bump branch with a person's commit alone" "$([ "$(branch)" = "$before" ] \
+    && grep -q "chore/bump-sandbox-pins has commits that no bot authored: $PERSON" "$pins_dir/out" \
+    && jq -e '.pulls[0] == {"number": 7, "state": "open", "body": "mine"}' "$pins_dir/state" > /dev/null \
+    && ! grep -qE '"method": "(POST|PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" \
+    && [ "$(requests 'last | .path')" = '"/installation/token"' ] && echo true)"
+fi
+# A person pushes to the bump branch after propose read it: --force-with-lease refuses the push, and the commit stays.
+main=$(pins_repo "$APP_BOT" 'FROM node:2'); pins_files 'FROM node:3'; rm -f "$pins_dir/race"
+if RACE="$pins_dir/race" pins_run "$main" '[{"number": 7, "state": "open"}]'; then
+  fail "propose keeps a person's commit pushed while it runs (it pushed: $(cat "$pins_dir/out"))"
+else
+  pins_ok "propose keeps a person's commit pushed while it runs" "$([ -s "$pins_dir/race" ] \
+    && [ "$(branch)" = "$(cat "$pins_dir/race")" ] && grep -q 'stale info' "$pins_dir/out" \
+    && ! grep -qE '"method": "(POST|PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" \
+    && [ "$(requests 'last | .path')" = '"/installation/token"' ] && echo true)"
+fi
 main=$(pins_repo "$ACTIONS" 'FROM node:3')
 before=$(branch); pins_files 'FROM node:2'
 pins_run "$main" '[{"number": 7, "state": "open"}]' || true
@@ -1308,9 +1340,16 @@ pins_files 'FROM node:1'; head -c 1048577 /dev/zero | tr '\0' a > "$pins_dir/run
 pins_refuses "a pin file over 1 MiB" "larger than"
 pins_files 'FROM node:1'; rm "$pins_dir/run/pins/VALIDATION.md"
 pins_refuses "a missing pin file instead of closing the pull request" "VALIDATION.md"
+# A FIFO opens at once (O_NONBLOCK) and is refused; a blocking open would wait for a writer until the deadline.
+pins_files 'FROM node:1'; rm "$pins_dir/run/pins/Dockerfile"; mkfifo "$pins_dir/run/pins/Dockerfile"
+pins_refuses "a pin file that is a FIFO, without waiting for a writer" "Dockerfile is not a regular file"
+pins_files 'FROM node:1'; rm "$pins_dir/run/pins/VALIDATION.md"; mkdir "$pins_dir/run/pins/VALIDATION.md"
+pins_refuses "a pin file that is a directory" "VALIDATION.md is not a regular file"
 pins_files 'FROM node:1'
 side=$(git -C "$pins_dir/origin.git" rev-parse side)
 main=$side pins_refuses "a base commit that is not on main" "is not on main"
+# A branch name is not a full SHA, even one that the API and git resolve: it moves.
+main=main pins_refuses "a base that is a branch name, not a full commit SHA" "not a full commit SHA"
 rm -rf "$pins_dir"
 
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged

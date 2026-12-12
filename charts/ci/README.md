@@ -300,18 +300,31 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
 - 두 claim은 `ci-release` 노드에 붙었던 적이 있으므로 `propose`는 그 내용을 그대로 믿지 않습니다.
   - base commit은 40자리 SHA이고 GitHub에서 main이거나 main의 조상이어야 합니다.
   - 각 파일은 symlink가 아닌 일반 파일, 1 MiB 이하, UTF-8이어야 합니다. 없으면 실패합니다(PR을 닫지 않습니다).
+    FIFO와 directory도 거부합니다. 파일은 `O_NONBLOCK`으로 열므로 FIFO는 writer를 기다리지 않고 바로 거부합니다.
   - 보고는 PR 본문의 code block에 넣고, backtick과 `@` mention을 무력화합니다.
 - `propose`는 agent-forge 하나에 `contents: write`, `pull_requests: write`만 가진 token을 받고, 끝나면 폐기합니다.
   - pin이 main과 같으면 열린 bump PR에 댓글을 달고 닫은 뒤 branch를 지웁니다.
-  - bump branch `chore/bump-sandbox-pins`에 bot이 아닌 사람의 commit이 있으면(merge commit 포함) branch와 PR을 건드리지 않습니다.
+  - bump branch `chore/bump-sandbox-pins`에 bot이 아닌 사람의 commit이 있으면(merge commit 포함) branch와 PR을 건드리지 않고 실패합니다.
     bot은 App bot과 이전 GitHub Actions bot(`github-actions[bot]`)입니다.
+    사람이 PR을 merge하거나 branch를 지울 때까지 매일 실행이 실패로 남습니다. 그 뒤 실행은 다시 pin을 제안합니다.
+    실패 이유는 step message에 있습니다. `propose`는 로그의 마지막 줄을 종료 message로 남깁니다(`FallbackToLogsOnError`). Pod는 끝나면 바로 지워집니다.
   - 그 밖에는 base에 pin을 적용한 commit을 App bot 이름으로 만들고 `git push --force-with-lease`로 branch를 바꾼 뒤 PR을 열거나 본문을 갱신합니다.
     branch가 이미 같은 pin을 가지고 있으면 push하지 않습니다.
 - bump PR의 검사는 Argo verify입니다. push가 webhook으로 Argo verify를 시작하고, 그 결과는 commit status `argo/verify`([아래](#commit-status-argoverify))로 PR에 보고됩니다.
   bump PR은 GitHub Actions Verify에 의존하지 않습니다. App 권한은 Contents·Pull requests·Commit statuses뿐이고 `actions` 권한이 없으므로 `verify.yml`을 dispatch하지 않습니다.
 - 필요한 것: GitHub App ID 두 개, Secrets Manager `/agent-release/github-app-key`, AppProject `ci`의 CronWorkflow 허용(argocd-env-addons).
-- 전환: 이 Workflow가 처음 성공하면 바로 agent-forge의 GitHub Actions `sandbox-pins.yml`을 PR로 지웁니다. Dependabot 설정은 그대로 둡니다.
-  두 workflow가 함께 돌면 서로의 commit을 사람의 commit으로 보지 않고 번갈아 branch를 바꿉니다.
+- 전환: agent-forge의 GitHub Actions `sandbox-pins.yml`은 같은 일정(`17 0 * * *` UTC)으로 실행합니다. 이 Workflow가 처음 성공하면 바로 `sandbox-pins.yml`을 PR로 지웁니다.
+  Dependabot 설정은 그대로 둡니다. 그때까지 두 workflow는 같은 시각에 실행되고, 첫날 같은 branch를 두고 겹칠 수 있습니다. 어느 경우에도 commit은 사라지지 않습니다.
+  - `propose`는 `github-actions[bot]`의 commit을 bot의 commit으로 보고 branch를 바꿉니다.
+  - `sandbox-pins.yml`은 App bot의 commit을 사람의 commit으로 보고 branch와 PR을 건드리지 않습니다.
+  - 두 쪽 모두 `git push --force-with-lease`로 push합니다. 한쪽이 branch를 읽은 뒤 push하기 전에 다른 쪽이 push하면, 늦은 쪽의 push가 거부되고 그 실행은 실패합니다.
+    다음 날 실행이 다시 제안합니다.
+- 수동 실행: 다음 명령은 CronWorkflow와 같은 template으로 Workflow를 만듭니다. `-p`(parameter)나 `--entrypoint` 없이 실행합니다.
+  실행 중인 pin Workflow가 있으면 mutex가 풀릴 때까지 기다립니다.
+
+  ```bash
+  argo submit -n agent-release --from cronwf/agent-forge-sandbox-pins
+  ```
 - CronWorkflow가 만드는 Workflow는 `workflowTemplateRef`와 `arguments`만 가지므로 policy `agent-release-workflows`가 허용합니다(k3s에서 확인).
 
 **남은 단계:** `publish`(prod ECR), `deploy`(argocd-env-apps), `verify-prod`, GitHub Release는 다음 변경에서 추가합니다.
