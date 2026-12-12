@@ -649,7 +649,7 @@ refuse "nothing of the release renders in mode off" 'agent-release' "$(without_s
 expect "the SecretStore pin renders before the registry, since the role outlives the release" \
   '^  name: agent-release-secret-stores$' "$no_registry"
 expect "the SecretStore pin renders in mode off" '^  name: agent-release-secret-stores$' "$mode_off"
-refuse "commit status renders only with both App IDs" 'ci-status|(^|[^-/])release-github-app|name: agent-release-github-app' \
+refuse "commit status and the sandbox pins render only with both App IDs" 'ci-status|(^|[^-/])release-github-app|name: agent-release-github-app|sandbox-pins' \
   "$(helm template ci charts/ci "${ci_set[@]}" --set githubApp.installationId=)"
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
@@ -717,8 +717,8 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}
 subjects: [{kind: ServiceAccount, name: ci-verify, namespace: agent-ci}]')"
 contract_refuses "status Workflows kept for a week" "kept 10 minutes after success" \
   "$(sed 's/secondsAfterSuccess: 600$/secondsAfterSuccess: 3600/' <<<"$ci")"
-contract_refuses "the App key for the build too" "the one ServiceAccount that needs it" \
-  "$(sed "s/'release-github-app': \['ci-status'\]/'release-github-app': ['ci-status', 'ci-release-build']/" <<<"$ci")"
+contract_refuses "the App key for the build too" "goes to the ServiceAccounts that need it" \
+  "$(sed "s/'release-github-app': \['ci-status', 'ci-release-propose'\]/'release-github-app': ['ci-status', 'ci-release-propose', 'ci-release-build']/" <<<"$ci")"
 contract_refuses "a watch Role that reads Pods" "ci-watch: get, list, watch on Workflows" \
   "$(sed '/^  name: ci-watch$/,/^---/s/resources: \[workflows\]/resources: [workflows, pods]/' <<<"$ci")"
 contract_refuses "a Role in agent-ci outside the Argo API" "no Pod here reaches another Pod's token" \
@@ -736,10 +736,50 @@ for d in (d for d in docs if d["kind"] == "WorkflowTemplate"):
             exec(sys.argv[2])
 print(yaml.safe_dump_all(docs, sort_keys=False))' "$1" "$2" <<<"$ci"
 }
-contract_refuses "the API token in the container with the App key" "the App key reaches the post container only" \
-  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"].append(dict(t["initContainers"][0]["volumeMounts"][1]))')"
+contract_refuses "the API token in the container with the App key" "the App key reaches the post init container only" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["initContainers"][1]["volumeMounts"].append(dict(t["initContainers"][0]["volumeMounts"][1]))')"
+# Argo copies the mounts of the main container into the wait container: the App key stays in an init container.
+contract_refuses "the App key in the status main container, which the wait container copies" "the App key reaches the post init container only" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"] = [{"name": "github-app", "mountPath": "/github-app", "readOnly": True}]')"
+contract_refuses "a status main container with a volume, which the wait container copies" "and the main container, whose mounts Argo copies" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["container"]["volumeMounts"] = [{"name": "work", "mountPath": "/work", "readOnly": True}]')"
 contract_refuses "a status run without its commit mutex" "one Workflow per commit at a time" \
   "$(change_steps 'd["metadata"]["name"] == "ci-status"' 'd["spec"].pop("synchronization")')"
+pins_step() { change_steps "d[\"metadata\"][\"name\"] == \"agent-forge-sandbox-pins\" and t[\"name\"] == \"$1\"" "$2"; }
+contract_refuses "the deploy key in the pins update" "with emptyDir and claim volumes only" \
+  "$(pins_step update 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
+contract_refuses "the App key in the pins fetch" "the App key reaches the propose init container only" \
+  "$(pins_step fetch 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}})')"
+# propose mounts the claims of the update node: the kernel that parses them is that of a new ci-release node of its own.
+contract_refuses "a pins propose on core-2c, whose kernel would parse the update node's claims" "on a new ci-release node of its own" \
+  "$(pins_step propose 't["nodeSelector"] = {"kubernetes.io/arch": "arm64"}; t["tolerations"] = [{"key": "opspresso.com/tier", "operator": "Equal", "value": "core", "effect": "NoSchedule"}]; t["affinity"] = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "karpenter.sh/nodepool", "operator": "In", "values": ["core-2c"]}]}]}}}')"
+contract_refuses "a pins propose on a node that other runs share" "on a new ci-release node of its own" \
+  "$(pins_step propose 't["nodeSelector"]["node-restriction.kubernetes.io/ci-release-run"] = "shared"')"
+contract_refuses "a pins propose that also tolerates the ci-docker taint" "on a new ci-release node of its own" \
+  "$(pins_step propose 't["tolerations"].append({"key": "opspresso.com/ci-docker", "operator": "Exists"})')"
+contract_refuses "the pins fetch, with its deploy key, on a ci-release node" "a step on NodePool ci-release runs as ci-release-build" \
+  "$(pins_step fetch 't.pop("affinity"); t["nodeSelector"] = {"karpenter.sh/nodepool": "ci-release", "node-restriction.kubernetes.io/ci-release-run": "{{pod.name}}"}; t["tolerations"] = [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]')"
+contract_refuses "a propose that leaves no failure message after podGC" "leaves its last log lines as the step message" \
+  "$(pins_step propose 't["initContainers"][0].pop("terminationMessagePolicy")')"
+contract_refuses "the App key in the pins update, which runs repository code" "with emptyDir and claim volumes only" \
+  "$(pins_step update 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}}); t["container"]["volumeMounts"].append({"name": "github-app", "mountPath": "/github-app"})')"
+contract_refuses "a propose init container that mirrors the main container's mounts" "the App key reaches the propose init container only" \
+  "$(pins_step propose 't["initContainers"][0]["mirrorVolumeMounts"] = True')"
+contract_refuses "a post init container that mirrors the main container's mounts" "the App key reaches the post init container only" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["initContainers"][1]["mirrorVolumeMounts"] = True')"
+# The run label value is the Pod name: a longer CronWorkflow name makes the propose Pod name longer than a label value.
+contract_refuses "a CronWorkflow name that makes a Pod name longer than 63 characters" "the Pod name, the run label value, has 63 characters at most" \
+  "$(sed '/^kind: CronWorkflow$/,/^spec:/s/^  name: agent-forge-sandbox-pins$/  name: agent-forge-sandbox-pins-every-day/' <<<"$ci")"
+contract_refuses "the App key in the pins main container, which the wait container copies" "the App key reaches the propose init container only" \
+  "$(pins_step propose 't["container"]["volumeMounts"] = [t["initContainers"][0]["volumeMounts"].pop(3)]')"
+contract_refuses "a pins main container with a volume, which the wait container copies" "and the main container, whose mounts Argo copies" \
+  "$(pins_step propose 't["container"]["volumeMounts"] = [{"name": "work", "mountPath": "/work"}]')"
+contract_refuses "a pins update that can change the source" "update reads the source and writes the pins" \
+  "$(pins_step update 't["container"]["volumeMounts"][1].pop("readOnly")')"
+contract_refuses "the checkout key for the build too" "goes to the ServiceAccounts that need it" \
+  "$(sed "s/\['ci-release-gate', 'ci-release-fetch'\]/['ci-release-gate', 'ci-release-fetch', 'ci-release-build']/" <<<"$ci")"
+contract_refuses "a CronWorkflow that runs two at a time" "the only CronWorkflow starts the sandbox pins" \
+  "$(sed 's/^  concurrencyPolicy: Forbid$/  concurrencyPolicy: Allow/' <<<"$ci")"
 kube='t.get("serviceAccountName") == "ci-forge-kube"'
 # The chart before the token volume: automountServiceAccountToken: true, which Argo leaves out of the Pod.
 automount_only=$(change_steps "$kube" '
@@ -789,8 +829,14 @@ contract_refuses "the deploy key in the release build" "with emptyDir and claim 
   "$(change_steps 't["name"] == "build"' 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
 contract_refuses "a Secret in the env of a release step" "no container reads a Secret through env" \
   "$(change_steps 't["name"] == "gate"' 't["container"]["env"].append({"name": "K", "valueFrom": {"secretKeyRef": {"name": "release-checkout-agent-forge", "key": "key"}}})')"
-contract_refuses "a release gate that may run on a CI node" "keeps off the CI NodePools" \
+contract_refuses "a release gate that may run on a CI node" "runs only on NodePool core-2c" \
   "$(change_steps 't["name"] == "gate"' 't.pop("affinity")')"
+contract_refuses "a release gate on NodePool general, which runs tenant apps" "runs only on NodePool core-2c" \
+  "$(change_steps 't["name"] == "gate"' 't["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"][0]["values"] = ["core-2c", "general"]')"
+contract_refuses "a release gate that also tolerates the ci-docker taint" "a step on NodePool ci-release runs as ci-release-build" \
+  "$(change_steps 't["name"] == "gate"' 't["tolerations"].append({"key": "opspresso.com/ci-docker", "operator": "Exists"})')"
+contract_refuses "a release Pod policy that accepts a NotIn list again" "allows NodePool core-2c only" \
+  "$(sed "s/e.operator == 'In'/e.operator == 'NotIn'/" <<<"$ci")"
 contract_refuses "a RoleBinding for the release build" "no RoleBinding names ci-release-build" \
   "$(sed '/^  name: ci-executor$/,/^---/s/    name: ci-release$/    name: ci-release-build/' <<<"$ci")"
 contract_refuses "a Role that reads release Secrets" "no Role reads Secrets" \
@@ -799,8 +845,47 @@ contract_refuses "a release Pod policy that only warns" "agent-release-pods: den
   "$(sed '/^  policyName: agent-release-pods$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
 contract_refuses "a release Pod policy that ignores a toleration of every taint" "or every taint, or selects ci-release" \
   "$(sed "s/: (has(t.operator) \&\& t.operator == 'Exists')))/: false))/" <<<"$ci")"
-contract_refuses "a release Pod policy that admits credentials on ci-sandboxes nodes" "excludes ci-release, ci-docker and ci-sandboxes" \
-  "$(sed "s/\['ci-release', 'ci-docker', 'ci-sandboxes'\].all(p, p in e.values)/['ci-release', 'ci-docker'].all(p, p in e.values)/" <<<"$ci")"
+contract_refuses "a release Workflow policy that lets argo retry run a finished Workflow" "a finished Workflow stays finished" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == "agent-release-workflows":
+        d["spec"]["validations"].pop()
+print(yaml.safe_dump_all(docs))' <<<"$ci")"
+contract_refuses "a release build without a node of its own" "on a node of its own" \
+  "$(change_steps 't["name"] == "build"' 't["nodeSelector"].pop("node-restriction.kubernetes.io/ci-release-run")')"
+contract_refuses "a pins update on a node that other runs share" "on a node of its own" \
+  "$(pins_step update 't["nodeSelector"]["node-restriction.kubernetes.io/ci-release-run"] = "shared"')"
+contract_refuses "a pins update on a run label that a kubelet can write" "on a node of its own" \
+  "$(pins_step update 'v = t["nodeSelector"].pop("node-restriction.kubernetes.io/ci-release-run"); t["nodeSelector"]["opspresso.com/ci-release-run"] = v')"
+contract_refuses "a release Pod policy without the node of its own" "repository code on a used node" \
+  "$(sed '/variables.credentialFree || variables.ownNode/d' <<<"$ci")"
+contract_refuses "a release Pod policy that accepts any run value" "the run label equal to its Pod name" \
+  "$(sed "s/\['node-restriction.kubernetes.io\/ci-release-run'\] == object.metadata.name/['node-restriction.kubernetes.io\/ci-release-run'] != ''/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits any account's credential on its own ci-release node" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed "s/object.spec.serviceAccountName == 'ci-release-propose'/object.spec.serviceAccountName != ''/" <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose share a node" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed 's/&& variables.onRelease && variables.ownNode$/\&\& variables.onRelease/' <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose off NodePool ci-release" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed 's/&& variables.onRelease && variables.ownNode$/\&\& variables.ownNode/' <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose tolerate any taint" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed "s/((t.key == 'opspresso.com\/ci-release' \&\& /((t.key != '' \&\& /" <<<"$ci")"
+# propose is admitted only on its own ci-release node, without a token or an image pull Secret, as a credential-free Pod.
+contract_refuses "a release Pod policy that admits propose on core-2c" "propose anywhere else" \
+  "$(sed "/object.spec.serviceAccountName != 'ci-release-propose' || variables.proposeOnOwnNode/d" <<<"$ci")"
+contract_refuses "a release Pod policy that admits propose with a ServiceAccount token" "without a token or an image pull Secret" \
+  "$(sed 's/ \&\& object.spec.automountServiceAccountToken == false$//' <<<"$ci")"
+contract_refuses "a release Pod policy that admits propose with an image pull Secret" "without a token or an image pull Secret" \
+  "$(sed 's/ || object.spec.imagePullSecrets.size() == 0)$/ || true)/' <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose use the host" "host access for every credential Pod" \
+  "$(sed 's/- expression: "!variables.hostAccess || variables.credentialFree"/- expression: "!variables.hostAccess || variables.credentialFree || variables.proposeOnOwnNode"/' <<<"$ci")"
+contract_refuses "a release Pod policy that admits a credential Pod tolerating any tier" "tolerates only the core-2c taint" \
+  "$(sed "s/t.key == 'opspresso.com\/tier' \&\& has(t.value) \&\& t.value == 'core' \&\& //" <<<"$ci")"
+contract_refuses "a release Pod policy without the toleration rule" "or with another toleration" \
+  "$(sed '/variables.credentialFree || variables.coreTolerationsOnly/d' <<<"$ci")"
+contract_refuses "a release Pod policy that admits credentials on NodePool general" "allows NodePool core-2c only" \
+  "$(sed "s/expression: \"\['core-2c'\]\"/expression: \"['core-2c', 'general']\"/" <<<"$ci")"
 contract_refuses "a release Pod policy that admits ephemeral containers" "ephemeral containers" \
   "$(sed "/ephemeralcontainers'\"$/d" <<<"$ci")"
 contract_refuses "a release Pod policy that lets a credential-free Pod off ci-release" "placement by name and ephemeral containers" \
@@ -918,7 +1003,7 @@ esac
 STUB
 chmod +x "$status_dir/bin/kubectl"
 status_read=$(yq '.spec.templates[0].initContainers[0].args[0]' charts/ci/files/ci-status.yaml)
-status_post=$(yq '.spec.templates[0].container.args[0]' charts/ci/files/ci-status.yaml)
+status_post=$(yq '.spec.templates[0].initContainers[] | select(.name == "post") | .args[0]' charts/ci/files/ci-status.yaml)
 SHA_A=1111111111111111111111111111111111111111
 # verify <name> <created> <phase> [jq change]: a verify Workflow of $SHA_A in agent-ci-docker, made from the fixture.
 verify() {
@@ -1023,9 +1108,10 @@ status_post() {
   port=$(cat "$status_dir/port")
   printf '{"repository":"opspresso/agent-forge","sha":"%s","state":"success","description":"Verify passed","target_url":"https://w/x"}' \
     "$SHA_A" > "$status_dir/status.json"
-  sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|; s|/work/status.json|$status_dir/status.json|" \
-    <<<"$status_post" > "$status_dir/post.py"
-  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I "$status_dir/post.py" > "$status_dir/out" 2>&1; code=$?
+  mkdir -p "$status_dir/lib"
+  sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|" charts/ci/files/github_app.py > "$status_dir/lib/github_app.py"
+  sed -e "s|/opt/ci|$status_dir/lib|; s|/work/status.json|$status_dir/status.json|" <<<"$status_post" > "$status_dir/post.py"
+  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I -B "$status_dir/post.py" > "$status_dir/out" 2>&1; code=$?
   kill "$pid"; wait "$pid" 2>/dev/null || true
   return $code
 }
@@ -1054,6 +1140,253 @@ if status_post 422; then fail "ci-status fails when GitHub refuses the status"; 
     "$(jq -cs 'map(.method)' "$status_dir/requests")"
 fi
 rm -rf "$status_dir"
+
+# The propose step of agent-forge-sandbox-pins against a GitHub stub that serves a local bare repository (REST and git).
+# Each case starts from main (the pins of $PIN_OLD) with the bump branch and the open pull requests that it names.
+# With RACE set to a file name, a person pushes a commit to the bump branch right after propose reads the branch, once,
+# and the stub writes that commit to the file.
+pins_dir=$(mktemp -d)
+mkdir -p "$pins_dir/lib"
+cat > "$pins_dir/github.py" <<'STUB'
+import http.server, json, os, re, subprocess, urllib.parse
+
+REPO, STATE, REQUESTS = os.environ["REPO"], os.environ["STATE"], os.environ["REQUESTS"]
+PREFIX = "/repos/opspresso/agent-forge"
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True)
+
+
+def commit(ref):
+    result = git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def respond(self, code, body=None, raw=None):
+        self.send_response(code)
+        self.end_headers()
+        if raw is not None:
+            self.wfile.write(raw.encode())
+        elif body is not None:
+            self.wfile.write(json.dumps(body).encode())
+
+    def handle_one(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        with open(REQUESTS, "a") as f:
+            f.write(json.dumps({"method": self.command, "path": path, "body": body,
+                                "auth": self.headers.get("Authorization")}) + "\n")
+        state = json.load(open(STATE))
+        route = (self.command, path)
+        if route[0] == "POST" and path.endswith("/access_tokens"):
+            return self.respond(201, {"token": "ghs_stubtoken"})
+        if route == ("DELETE", "/installation/token"):
+            return self.respond(204)
+        if route == ("GET", "/app"):
+            return self.respond(200, {"slug": "agent-ci"})
+        if route == ("GET", "/users/agent-ci[bot]"):
+            return self.respond(200, {"id": 99})
+        if not path.startswith(PREFIX):
+            return self.respond(404, {"message": "Not Found"})
+        path = path[len(PREFIX):]
+        route = (self.command, path)
+        if m := re.fullmatch(r"/compare/(.+)\.\.\.(.+)", path):
+            a, b = commit(m[1]), commit(m[2])
+            if not a or not b:
+                return self.respond(404, {"message": "Not Found"})
+            base = git("merge-base", a, b).stdout.strip()
+            status = "identical" if a == b else "ahead" if base == a else "behind" if base == b else "diverged"
+            log = git("log", "--reverse", "--format=%H%x00%an%x00%ae", f"{base}..{b}").stdout.splitlines()
+            commits = [{"sha": h, "commit": {"author": {"name": n, "email": e}}} for h, n, e in (line.split("\0") for line in log)]
+            return self.respond(200, {"status": status, "commits": commits})
+        if self.command == "GET" and path.startswith("/contents/"):
+            ref = urllib.parse.parse_qs(url.query)["ref"][0]
+            shown = git("show", f"{ref}:{path[len('/contents/'):]}")
+            return self.respond(200, raw=shown.stdout) if shown.returncode == 0 else self.respond(404, {"message": "Not Found"})
+        if self.command == "GET" and path.startswith("/git/ref/heads/"):
+            ref = "refs/heads/" + path[len("/git/ref/heads/"):]
+            sha = commit(ref)
+            if sha and os.environ.get("RACE") and not os.path.exists(os.environ["RACE"]):
+                person = dict(os.environ, GIT_AUTHOR_NAME="Person", GIT_AUTHOR_EMAIL="person@example.invalid",
+                              GIT_COMMITTER_NAME="Person", GIT_COMMITTER_EMAIL="person@example.invalid")
+                fix = subprocess.run(["git", "-C", REPO, "commit-tree", f"{sha}^{{tree}}", "-p", sha, "-m", "fix"],
+                                     env=person, capture_output=True, text=True, check=True).stdout.strip()
+                git("update-ref", ref, fix, sha)
+                with open(os.environ["RACE"], "w") as f:
+                    f.write(fix)
+            return self.respond(200, {"object": {"sha": sha}}) if sha else self.respond(404, {"message": "Not Found"})
+        if self.command == "DELETE" and path.startswith("/git/refs/heads/"):
+            git("update-ref", "-d", "refs/heads/" + path[len("/git/refs/heads/"):])
+            return self.respond(204)
+        if route == ("GET", "/pulls"):
+            return self.respond(200, [p for p in state["pulls"] if p["state"] == "open"])
+        if route == ("POST", "/pulls"):
+            state["pulls"].append({"number": 100 + len(state["pulls"]), "state": "open", **body})
+        elif self.command == "PATCH" and (m := re.fullmatch(r"/pulls/(\d+)", path)):
+            for pull in state["pulls"]:
+                if pull["number"] == int(m[1]):
+                    pull.update(body)
+        elif not (self.command == "POST" and re.fullmatch(r"/issues/\d+/comments", path)):
+            return self.respond(404, {"message": "Not Found"})
+        json.dump(state, open(STATE, "w"))
+        return self.respond(200, {})
+
+    do_GET = do_POST = do_PATCH = do_DELETE = handle_one
+
+    def log_message(self, *args):
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+STUB
+openssl genrsa -out "$pins_dir/key" 2048 2>/dev/null
+pins_propose=$(yq 'select(.kind == "WorkflowTemplate") | .spec.templates[] | select(.name == "propose")
+  | .initContainers[] | select(.name == "propose") | .args[0]' charts/ci/files/agent-forge-sandbox-pins.yaml)
+PERSON="Person <person@example.invalid>"
+ACTIONS="github-actions[bot] <41898283+github-actions[bot]@users.noreply.github.com>"
+APP_BOT="agent-ci[bot] <99+agent-ci[bot]@users.noreply.github.com>"
+# pins_repo <branch author or ""> <branch Dockerfile>: a bare repository with main and, for an author, the bump branch
+# (one commit of that author on main). Prints main's commit.
+pins_repo() {
+  local work="$pins_dir/work" name email
+  rm -rf "$work" "$pins_dir/origin.git"
+  git init -q -b main "$work" && mkdir -p "$work/sandbox" "$work/docs"
+  printf 'FROM node:1\n' > "$work/sandbox/Dockerfile" && printf 'node 1\n' > "$work/docs/VALIDATION.md"
+  git -C "$work" add -A && git -C "$work" -c user.name=p -c user.email=p@example.invalid commit -qm main
+  git -C "$work" switch -q -c side && git -C "$work" -c user.name=p -c user.email=p@example.invalid commit -q --allow-empty -m side
+  git -C "$work" switch -q main
+  if [ -n "$1" ]; then
+    name=${1% <*} email=${1##*<}; email=${email%>}
+    git -C "$work" switch -q -c chore/bump-sandbox-pins
+    printf '%s\n' "$2" > "$work/sandbox/Dockerfile"
+    git -C "$work" -c "user.name=$name" -c "user.email=$email" commit -qam bump
+    git -C "$work" switch -q main
+  fi
+  git clone -q --bare "$work" "$pins_dir/origin.git"
+  git -C "$pins_dir/origin.git" config uploadpack.allowAnySHA1InWant true
+  git -C "$pins_dir/origin.git" rev-parse main
+}
+# pins_run <base commit> <open pull requests as JSON>: runs propose on the files in $pins_dir/run, which the case made.
+# A run that does not end in 60 seconds (a handoff file that blocks) is stopped and fails.
+pins_run() {
+  local run="$pins_dir/run" port pid code
+  rm -f "$pins_dir/requests" "$pins_dir/port" "$pins_dir/out"; rm -rf "$run/work"; mkdir -p "$run/work"
+  printf '%s\n' "$1" > "$run/source/commit"
+  printf '{"pulls": %s}' "$2" > "$pins_dir/state"
+  RACE="${RACE:-}" REPO="$pins_dir/origin.git" STATE="$pins_dir/state" REQUESTS="$pins_dir/requests" \
+    python3 -I "$pins_dir/github.py" > "$pins_dir/port" & pid=$!
+  until [ -s "$pins_dir/port" ]; do sleep 0.1; done
+  port=$(cat "$pins_dir/port")
+  sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$pins_dir/key|" charts/ci/files/github_app.py > "$pins_dir/lib/github_app.py"
+  # A placeholder first: $run itself may be under /tmp.
+  sed -e 's|/opt/ci|@lib@|; s|/source/|@run@/source/|g; s|/pins/|@run@/pins/|g; s|/work/|@run@/work/|g' \
+    -e "s|https://github.com/opspresso/agent-forge.git|file://$pins_dir/origin.git|; s|@lib@|$pins_dir/lib|; s|@run@|$run|g" \
+    <<<"$pins_propose" > "$pins_dir/propose.py"
+  GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 perl -e 'alarm shift; exec @ARGV' 60 \
+    python3 -I -B "$pins_dir/propose.py" > "$pins_dir/out" 2>&1; code=$?
+  [ "$code" -ne 142 ] || echo "propose did not end in 60 seconds" >> "$pins_dir/out"
+  kill "$pid"; wait "$pid" 2>/dev/null || true
+  return $code
+}
+# pins_files <Dockerfile> [report]: the files that update wrote.
+pins_files() {
+  rm -rf "$pins_dir/run"; mkdir -p "$pins_dir/run/source" "$pins_dir/run/pins"
+  printf '%s\n' "$1" > "$pins_dir/run/pins/Dockerfile"; printf 'node 1\n' > "$pins_dir/run/pins/VALIDATION.md"
+  printf '%s\n' "${2:-node 2 (was 1)}" > "$pins_dir/run/pins/report.txt"
+}
+branch() { git -C "$pins_dir/origin.git" rev-parse -q --verify refs/heads/chore/bump-sandbox-pins || echo none; }
+requests() { jq -cs "${1:-map(.method + \" \" + .path)}" "$pins_dir/requests" 2>/dev/null || echo '[]'; }
+pins_ok() { if [ "$2" = true ]; then pass "$1"; else fail "$1 ($(cat "$pins_dir/out"); $(requests))"; fi; }
+
+main=$(pins_repo "" "")
+pins_files 'FROM node:2' 'node 2 (was 1) `x` @someone'
+if pins_run "$main" '[]'; then
+  head=$(branch)
+  ok=$([ "$(git -C "$pins_dir/origin.git" rev-parse "$head^")" = "$main" ] \
+    && [ "$(git -C "$pins_dir/origin.git" show "$head:sandbox/Dockerfile")" = 'FROM node:2' ] \
+    && [ "$(git -C "$pins_dir/origin.git" log -1 --format='%an <%ae>' "$head")" = "$APP_BOT" ] && echo true)
+  pins_ok "propose pushes the bump commit on main as the App bot" "$ok"
+  body=$(requests '[.[] | select(.method == "POST" and .path == "/repos/opspresso/agent-forge/pulls") | .body.body] | .[0]')
+  expect "propose opens the pull request with the report fenced, without backticks or mentions" "node 2 \(was 1\) 'x' @[^s]+someone" "$body"
+  refuse "propose mentions nobody" "@someone" "$body"
+  expect "propose revokes its token at the end" '"DELETE /installation/token"\]$' "$(requests)"
+  expect "propose asks for one token: agent-forge alone, contents and pull_requests write only" \
+    '^\[\["/app/installations/7654321/access_tokens",\{"repositories":\["agent-forge"\],"permissions":\{"contents":"write","pull_requests":"write"\}\}\]\]$' \
+    "$(requests '[.[] | select(.path | endswith("/access_tokens")) | [.path, .body]]')"
+  expect "propose calls the repository, reads its bot and revokes with that token only" '^\["Bearer ghs_stubtoken"\]$' \
+    "$(requests '[.[] | select(.path | startswith("/repos/") or . == "/installation/token" or startswith("/users/")) | .auth] | unique')"
+else
+  fail "propose pushes the bump commit on main as the App bot ($(cat "$pins_dir/out"))"
+fi
+main=$(pins_repo "$APP_BOT" 'FROM node:2')
+pins_files 'FROM node:1'
+pins_run "$main" '[{"number": 7, "state": "open"}]' || true
+pins_ok "propose closes the pull request and deletes the branch when main is current" "$([ "$(branch)" = none ] \
+  && jq -e '.pulls[0].state == "closed"' "$pins_dir/state" > /dev/null && grep -q '"/repos/opspresso/agent-forge/issues/7/comments"' "$pins_dir/requests" && echo true)"
+# A person's commit on the bump branch: the run changes nothing and fails, so the Workflow shows it until the branch
+# is resolved.
+main=$(pins_repo "$PERSON" 'FROM node:3')
+before=$(branch); pins_files 'FROM node:2'
+if pins_run "$main" '[{"number": 7, "state": "open", "body": "mine"}]'; then
+  fail "propose fails and leaves a bump branch with a person's commit alone (it succeeded: $(cat "$pins_dir/out"))"
+else
+  pins_ok "propose fails and leaves a bump branch with a person's commit alone" "$([ "$(branch)" = "$before" ] \
+    && grep -q "chore/bump-sandbox-pins has commits that no bot authored: $PERSON" "$pins_dir/out" \
+    && jq -e '.pulls[0] == {"number": 7, "state": "open", "body": "mine"}' "$pins_dir/state" > /dev/null \
+    && ! grep -qE '"method": "(POST|PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" \
+    && [ "$(requests 'last | .path')" = '"/installation/token"' ] && echo true)"
+fi
+# A person pushes to the bump branch after propose read it: --force-with-lease refuses the push, and the commit stays.
+main=$(pins_repo "$APP_BOT" 'FROM node:2'); pins_files 'FROM node:3'; rm -f "$pins_dir/race"
+if RACE="$pins_dir/race" pins_run "$main" '[{"number": 7, "state": "open"}]'; then
+  fail "propose keeps a person's commit pushed while it runs (it pushed: $(cat "$pins_dir/out"))"
+else
+  pins_ok "propose keeps a person's commit pushed while it runs" "$([ -s "$pins_dir/race" ] \
+    && [ "$(branch)" = "$(cat "$pins_dir/race")" ] && grep -q 'stale info' "$pins_dir/out" \
+    && ! grep -qE '"method": "(POST|PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" \
+    && [ "$(requests 'last | .path')" = '"/installation/token"' ] && echo true)"
+fi
+main=$(pins_repo "$ACTIONS" 'FROM node:3')
+before=$(branch); pins_files 'FROM node:2'
+pins_run "$main" '[{"number": 7, "state": "open"}]' || true
+pins_ok "propose takes over the bump branch of the GitHub Actions workflow" "$([ "$(branch)" != "$before" ] \
+  && [ "$(git -C "$pins_dir/origin.git" show "$(branch):sandbox/Dockerfile")" = 'FROM node:2' ] && echo true)"
+main=$(pins_repo "$APP_BOT" 'FROM node:2')
+before=$(branch); pins_files 'FROM node:2'
+pins_run "$main" '[{"number": 7, "state": "open"}]' || true
+pins_ok "propose keeps a bump branch that holds the pins and updates the pull request" "$([ "$(branch)" = "$before" ] \
+  && jq -e '.pulls[0].body | test("node 2")' "$pins_dir/state" > /dev/null && echo true)"
+# pins_refuses <name> <message>: propose fails with the message, changes nothing, and revokes a token it got.
+pins_refuses() {
+  if pins_run "$main" '[{"number": 7, "state": "open"}]' || ! grep -q -- "$2" "$pins_dir/out" || [ "$(branch)" != "$before" ] \
+    || grep -qE '"method": "(PATCH|DELETE)", "path": "/repos' "$pins_dir/requests" 2>/dev/null \
+    || { [ -s "$pins_dir/requests" ] && [ "$(requests 'last | .path')" != '"/installation/token"' ]; }; then
+    fail "propose refuses $1 ($(cat "$pins_dir/out"); $(requests))"; else pass "propose refuses $1"; fi
+}
+main=$(pins_repo "$APP_BOT" 'FROM node:2'); before=$(branch)
+pins_files 'FROM node:1'; ln -sf /etc/hosts "$pins_dir/run/pins/Dockerfile"
+pins_refuses "a pin file that is a symlink" "Dockerfile"
+pins_files 'FROM node:1'; head -c 1048577 /dev/zero | tr '\0' a > "$pins_dir/run/pins/Dockerfile"
+pins_refuses "a pin file over 1 MiB" "larger than"
+pins_files 'FROM node:1'; rm "$pins_dir/run/pins/VALIDATION.md"
+pins_refuses "a missing pin file instead of closing the pull request" "VALIDATION.md"
+# A FIFO opens at once (O_NONBLOCK) and is refused; a blocking open would wait for a writer until the deadline.
+pins_files 'FROM node:1'; rm "$pins_dir/run/pins/Dockerfile"; mkfifo "$pins_dir/run/pins/Dockerfile"
+pins_refuses "a pin file that is a FIFO, without waiting for a writer" "Dockerfile is not a regular file"
+pins_files 'FROM node:1'; rm "$pins_dir/run/pins/VALIDATION.md"; mkdir "$pins_dir/run/pins/VALIDATION.md"
+pins_refuses "a pin file that is a directory" "VALIDATION.md is not a regular file"
+pins_files 'FROM node:1'
+side=$(git -C "$pins_dir/origin.git" rev-parse side)
+main=$side pins_refuses "a base commit that is not on main" "is not on main"
+# A branch name is not a full SHA, even one that the API and git resolve: it moves.
+main=main pins_refuses "a base that is a branch name, not a full commit SHA" "not a full commit SHA"
+rm -rf "$pins_dir"
 
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
 # inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
@@ -1116,7 +1449,8 @@ if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.
   if argo lint --offline charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml >/dev/null; then
     pass "argo lint accepts the WorkflowTemplates"; else fail "argo lint accepts the WorkflowTemplates"; fi
-  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml charts/ci/files/ci-status.yaml >/dev/null; then
+  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml charts/ci/files/ci-status.yaml \
+    charts/ci/files/agent-forge-sandbox-pins.yaml >/dev/null; then
     pass "argo lint accepts the CI WorkflowTemplates"; else fail "argo lint accepts the CI WorkflowTemplates"; fi
 else
   echo "skip argo lint (argo CLI not installed)"

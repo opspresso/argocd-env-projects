@@ -1,0 +1,375 @@
+# The agent-forge Sandbox pins: every day, the newest release in each line of every Sandbox version pin (toolchains,
+# development tools and coding CLIs), as one bump pull request from main. A new major version, language line or 0.x
+# minor version is reported as held and never applied. The webhook starts verify on each push to the bump branch.
+#
+# fetch (ci-release-fetch, the read-only deploy key, NodePool core-2c) archives main into claim source. update
+# (ci-release-build, NodePool ci-release, no credential) runs `pnpm update-sandbox` of that commit and writes the pin
+# files and its report to claim pins. propose (ci-release-propose, the GitHub App key) runs no repository code, on a new
+# ci-release node of its own. Both claims were attached to the update node, where repository code can gain node root:
+# - The content: propose takes nothing on trust. The base commit must be on main (GitHub), and each file is a regular
+#   file of bounded size and UTF-8 text.
+# - The file system: node root can write a crafted ext4 image, which the kernel and the EBS CSI driver of the node that
+#   mounts the claim parse. The content checks do not cover that layer, so propose does not mount the claims on core-2c,
+#   which runs shared platform services. Kernel compromise of the propose node gives the App key.
+#
+# The run label value is the Pod name, and a label value has 63 characters at most. The CronWorkflow names a Workflow
+# agent-forge-sandbox-pins-<Unix time> (35 characters), and argo resubmit adds '-' and 5 characters (41). Argo 4.1.6
+# names a Pod <Workflow>-<template>-<FNV-32a hash, 10 digits at most>, so update has 59 and propose 60 characters at most
+# (scripts/ci_contract.py). Only when two node names of one Workflow have the same 32-bit hash does Argo use a 64-bit hash
+# (20 digits); the API server then refuses the Pod, and the run fails.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: agent-forge-sandbox-pins
+  namespace: agent-release
+spec:
+  entrypoint: pins
+  serviceAccountName: ci-release
+  automountServiceAccountToken: false
+  executor:
+    serviceAccountName: ci-release
+  activeDeadlineSeconds: 3600
+  synchronization:
+    mutexes:
+      - name: agent-forge-sandbox-pins
+  ttlStrategy:
+    secondsAfterSuccess: 604800
+    secondsAfterFailure: 1209600
+  podGC:
+    strategy: OnPodCompletion
+  workflowMetadata:
+    labels:
+      ci.opspresso.com/repo: agent-forge
+      ci.opspresso.com/pipeline: pins
+  podMetadata:
+    labels:
+      ci.opspresso.com/role: pins
+  securityContext:
+    runAsUser: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    fsGroup: 65534
+    seccompProfile: {type: RuntimeDefault}
+  volumeClaimGC:
+    strategy: OnWorkflowCompletion
+  volumeClaimTemplates:
+    - metadata:
+        name: source
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3-ephemeral
+        resources:
+          requests: {storage: 1Gi}
+    - metadata:
+        name: pins
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3-ephemeral
+        resources:
+          requests: {storage: 1Gi}
+  volumes:
+    - name: checkout-key
+      secret:
+        secretName: release-checkout-agent-forge
+        defaultMode: 0440
+    - name: known-hosts
+      configMap:
+        name: ci-known-hosts
+  templates:
+    - name: pins
+      dag:
+        tasks:
+          - name: fetch
+            template: fetch
+          - name: update
+            template: update
+            depends: fetch
+          - name: propose
+            template: propose
+            depends: update
+    - name: fetch
+      activeDeadlineSeconds: 600
+      serviceAccountName: ci-release-fetch
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      # A Pod with a credential runs only on NodePool core-2c, which runs platform services only: no repository code,
+      # no CI and no Runway tenant app (admission policy agent-release-pods).
+      tolerations:
+        - {key: opspresso.com/tier, operator: Equal, value: core, effect: NoSchedule}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: karpenter.sh/nodepool, operator: In, values: [core-2c]}
+      volumes:
+        - name: work
+          emptyDir: {}
+      initContainers:
+        - name: checkout
+          image: &git alpine/git:v2.54.0
+          command: [sh, -euc]
+          args:
+            - |
+              # ssh refuses a group-readable key (the Secret volume is group-readable for fsGroup) and a key without
+              # its final newline, which a Secrets Manager value often loses.
+              (umask 077; cat /var/run/ci/checkout-key/key > "$HOME/key")
+              if [ -n "$(tail -c 1 "$HOME/key")" ]; then echo >> "$HOME/key"; fi
+              export GIT_SSH_COMMAND="ssh -i $HOME/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ci/known_hosts"
+              git clone -q --depth=1 --no-tags --single-branch --branch=main --no-checkout "git@github.com:${REPOSITORY}.git" /work/src
+              rm -f "$HOME/key"
+          env:
+            - &repository {name: REPOSITORY, value: opspresso/agent-forge}
+            # alpine/git has a passwd entry for nobody (65534), which ssh needs.
+            - &tmp-home {name: HOME, value: /tmp}
+          securityContext: &unprivileged
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources: &small
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: checkout-key, mountPath: /var/run/ci/checkout-key, readOnly: true}
+            - {name: known-hosts, mountPath: /etc/ci, readOnly: true}
+      # The files of main's head and its SHA, for update (the files) and propose (the base of the bump commit).
+      container:
+        image: *git
+        command: [sh, -euc]
+        args:
+          - |
+            git -C /work/src archive --format=tar -o /source/source.tar HEAD
+            git -C /work/src rev-parse HEAD > /source/commit
+            echo "main is $(cat /source/commit)"
+        env:
+          - *tmp-home
+        securityContext: *unprivileged
+        resources: *small
+        volumeMounts:
+          - {name: work, mountPath: /work}
+          - {name: source, mountPath: /source}
+    - name: update
+      activeDeadlineSeconds: 1200
+      # Repository code and its dependencies run here: no Role, no token, no key. Policy agent-release-pods admits this
+      # Pod on NodePool ci-release only as ci-release-build with emptyDir and claim volumes, on a new node of its own
+      # (the run label, as in the release build).
+      serviceAccountName: ci-release-build
+      nodeSelector: &own-release-node
+        karpenter.sh/nodepool: ci-release
+        node-restriction.kubernetes.io/ci-release-run: "{{pod.name}}"
+      tolerations: &release-tolerations
+        - {key: opspresso.com/ci-release, operator: Equal, value: "true", effect: NoSchedule}
+      volumes:
+        - name: work
+          emptyDir: {}
+      container:
+        image: node:26.14.0-bookworm
+        command: [bash, -euo, pipefail, -c]
+        args:
+          - |
+            mkdir -p "$HOME" /work/src
+            tar -xf /source/source.tar -C /work/src
+            cd /work/src
+            # The pnpm of package.json packageManager. Node 26 ships no corepack.
+            pm=$(node -p 'require("./package.json").packageManager.split("+")[0]')
+            case "$pm" in pnpm@[0-9]*) ;; *) echo "packageManager is not a pnpm version: $pm"; exit 1 ;; esac
+            npm install --global --prefix "$HOME/pnpm" --no-fund --no-audit --allow-scripts=pnpm "$pm" > /dev/null
+            export PATH="$HOME/pnpm/bin:$PATH"
+            pnpm install --frozen-lockfile
+            # update-sandbox keeps a pin when the newest release is lower ("warning:"), and holds a new major version
+            # or language line ("held:"). The report goes into the pull request.
+            pnpm --silent update-sandbox | tee /pins/report.txt
+            # The files that update-sandbox writes (PinFile in scripts/sandboxPins.ts).
+            cp sandbox/Dockerfile /pins/Dockerfile
+            cp docs/VALIDATION.md /pins/VALIDATION.md
+        env:
+          - {name: HOME, value: /work/home}
+        securityContext: *unprivileged
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {memory: 4Gi}
+        volumeMounts:
+          - {name: work, mountPath: /work}
+          - {name: source, mountPath: /source, readOnly: true}
+          - {name: pins, mountPath: /pins}
+    - name: propose
+      activeDeadlineSeconds: 600
+      # The App key on a new ci-release node of its own (the run label, as in update): the kernel that parses the
+      # claims of the update node runs nothing else. Policy agent-release-pods admits a credential on NodePool ci-release
+      # for this account only.
+      serviceAccountName: ci-release-propose
+      nodeSelector: *own-release-node
+      tolerations: *release-tolerations
+      volumes:
+        - name: work
+          emptyDir: {}
+        - name: github-app
+          secret:
+            secretName: release-github-app
+            defaultMode: 0440
+        - name: github-app-lib
+          configMap:
+            name: ci-github-app
+            items: [{key: github_app.py, path: github_app.py}]
+      initContainers:
+        # The bump pull request: pushed with --force-with-lease, so a commit that a person adds is never dropped. When
+        # the bump branch holds a commit that is not a bot's, the run changes nothing and fails, so the Workflow shows it
+        # until a person resolves the branch. Its last log lines become the step message: podGC deletes the Pod.
+        - name: propose
+          image: &python python:3.13.18-trixie
+          command: [python3, -I, -c]
+          args:
+            - |
+              import base64, os, re, stat, subprocess, sys, urllib.parse
+              sys.path.insert(0, "/opt/ci")
+              import github_app
+
+              OWNER, NAME = "opspresso", "agent-forge"
+              BRANCH = "chore/bump-sandbox-pins"
+              REMOTE = "https://github.com/opspresso/agent-forge.git"
+              PINS = {"sandbox/Dockerfile": "/pins/Dockerfile", "docs/VALIDATION.md": "/pins/VALIDATION.md"}
+              # The bump commits of the GitHub Actions workflow that this Workflow replaces: not a person's work either.
+              ACTIONS_BOT = "github-actions[bot] <41898283+github-actions[bot]@users.noreply.github.com>"
+              LIMIT = 1 << 20
+
+
+              def handoff(path):
+                  """A file of a claim that a ci-release node had: a regular file (no symlink), 1 MiB at most, UTF-8.
+                  O_NONBLOCK: a FIFO opens at once and is refused below, instead of blocking until the deadline."""
+                  try:
+                      fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  except OSError as error:
+                      sys.exit(f"{path}: {error.strerror}")
+                  # Before fdopen, which raises its own error for a directory.
+                  if not stat.S_ISREG(os.fstat(fd).st_mode):
+                      sys.exit(f"{path} is not a regular file")
+                  with os.fdopen(fd, "rb") as f:
+                      data = f.read(LIMIT + 1)
+                  if len(data) > LIMIT:
+                      sys.exit(f"{path} is larger than {LIMIT} bytes")
+                  try:
+                      return data.decode()
+                  except UnicodeDecodeError:
+                      sys.exit(f"{path} is not UTF-8 text")
+
+
+              base = handoff("/source/commit").strip()
+              if not re.fullmatch(r"[0-9a-f]{40}", base):
+                  sys.exit("the base commit is not a full commit SHA")
+              pins = {path: handoff(source) for path, source in PINS.items()}
+              report = handoff("/pins/report.txt")
+
+              with github_app.token(NAME, {"contents": "write", "pull_requests": "write"}) as token:
+                  auth = f"Bearer {token}"
+
+                  def api(method, path, body=None, **options):
+                      return github_app.call(method, f"/repos/{OWNER}/{NAME}{path}", auth, body, **options)
+
+                  if api("GET", f"/compare/{base}...main")["status"] not in ("identical", "ahead"):
+                      sys.exit(f"{base} is not on main")
+                  current = {path: api("GET", f"/contents/{path}?ref={base}", accept=github_app.RAW) for path in PINS}
+                  changed = pins != current
+                  bot = github_app.bot_identity(auth)
+                  bots = {ACTIONS_BOT, bot}
+                  ref = api("GET", f"/git/ref/heads/{BRANCH}", missing=True)
+                  remote = ref["object"]["sha"] if ref else ""
+                  if remote:
+                      commits = api("GET", f"/compare/main...{remote}")["commits"]
+                      authors = {f"{c['commit']['author']['name']} <{c['commit']['author']['email']}>" for c in commits}
+                      if authors - bots:
+                          # Merge commits, such as one from the "Update branch" button, count too: their author is a person.
+                          sys.exit(f"{BRANCH} has commits that no bot authored: {', '.join(sorted(authors - bots))}. This run "
+                                   "does not push to, close, edit or open its pull request. Merge the pull request or delete "
+                                   "the branch; the next run then proposes the pins again.")
+                  pulls = api("GET", f"/pulls?head={OWNER}:{urllib.parse.quote(BRANCH)}&state=open")
+                  if not changed:
+                      for pull in pulls:
+                          api("POST", f"/issues/{pull['number']}/comments",
+                              {"body": "main의 Sandbox pin이 모두 각 계열의 최신이라 닫습니다."})
+                          api("PATCH", f"/pulls/{pull['number']}", {"state": "closed"})
+                      if remote:
+                          api("DELETE", f"/git/refs/heads/{BRANCH}")
+                      print("main holds the newest pin in each line.")
+                      sys.exit(0)
+                  # A new main commit alone does not move the bump branch: verify on the branch checks the pins, and the
+                  # release checks them again on the merged tree.
+                  if remote and all(api("GET", f"/contents/{path}?ref={remote}", accept=github_app.RAW) == text
+                                    for path, text in pins.items()):
+                      print("The bump branch already holds these pins.")
+                  else:
+                      name, email = re.fullmatch(r"(.*) <(.*)>", bot).groups()
+                      basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+                      env = dict(os.environ, HOME="/work/home", GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="1",
+                                 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                                 GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}")
+
+                      def git(*args):
+                          subprocess.run(["git", "-C", "/work/repo", *args], env=env, check=True)
+
+                      os.makedirs("/work/repo")
+                      os.makedirs("/work/home")
+                      git("init", "-q")
+                      git("fetch", "-q", "--depth=1", "--no-tags", REMOTE, base)
+                      git("checkout", "-q", "FETCH_HEAD")
+                      for path, text in pins.items():
+                          with open(f"/work/repo/{path}", "w") as f:
+                              f.write(text)
+                      git("-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-qam",
+                          "chore(sandbox): bump pins to the newest release in each line")
+                      git("push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{remote}", REMOTE, f"HEAD:refs/heads/{BRANCH}")
+                      print(f"pushed {BRANCH}")
+                  # The report is the update step's output: no fence breaks out, and no @ mentions anyone.
+                  text = report[:20000].replace("`", "'").replace("@", "@​")
+                  body = "\n".join([
+                      "## 요약", "",
+                      "Sandbox의 toolchain·개발 도구·coding CLI pin을 각 계열(같은 major, Python은 같은 3.x, 1.0 전의 도구는 같은 "
+                      "0.minor)의 최신 릴리즈로 올립니다. `pnpm update-sandbox`가 생성했습니다. `held:` 줄은 적용하지 않은 새 "
+                      "major·계열입니다.", "",
+                      "## 변경", "", "```", text, "```", "",
+                      "## 검증", "",
+                      "branch에 push하면 Argo verify가 실행됩니다. verify의 runtime 단계가 full Sandbox를 build하고 `pnpm "
+                      "test:models`와 `pnpm test:sandbox`로 확인합니다. verify가 통과한 뒤 merge합니다."])
+                  if pulls:
+                      api("PATCH", f"/pulls/{pulls[0]['number']}", {"body": body})
+                  else:
+                      api("POST", "/pulls", {"title": "chore(sandbox): bump pins to the newest release in each line",
+                                             "head": BRANCH, "base": "main", "body": body})
+          env:
+            - {name: GITHUB_APP_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: id}}}
+            - {name: GITHUB_APP_INSTALLATION_ID, valueFrom: {configMapKeyRef: {name: ci-github-app, key: installation-id}}}
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext: *unprivileged
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: source, mountPath: /source, readOnly: true}
+            - {name: pins, mountPath: /pins, readOnly: true}
+            - {name: github-app, mountPath: /github-app, readOnly: true}
+            - {name: github-app-lib, mountPath: /opt/ci, readOnly: true}
+      # No volume: Argo copies the mounts of this container into the wait container.
+      container:
+        image: *python
+        command: ["true"]
+        securityContext: *unprivileged
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: agent-forge-sandbox-pins
+  namespace: agent-release
+spec:
+  schedules: ["17 0 * * *"]
+  timezone: UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  workflowSpec:
+    workflowTemplateRef:
+      name: agent-forge-sandbox-pins

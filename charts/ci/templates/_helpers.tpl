@@ -42,8 +42,8 @@ container:
       drop: [ALL]
 {{- end }}
 
-{{- /* Commit status argo/verify (templates/status.yaml): with the release, when both App IDs are set. */}}
-{{- define "ci.status" -}}
+{{- /* The GitHub App (commit status, sandbox pins): with the release, when both App IDs are set. */}}
+{{- define "ci.githubApp" -}}
 {{- if and (include "ci.release" .) .Values.githubApp.id .Values.githubApp.installationId }}true{{ end }}
 {{- end }}
 

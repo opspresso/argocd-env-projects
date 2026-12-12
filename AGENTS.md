@@ -141,12 +141,23 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   the build Pod can reach the executor token. Admission policy `agent-release-pods` enforces the placement: a Pod that may run on
   a CI node (it tolerates the taint of `ci-release`, `ci-docker` or `ci-sandboxes`, or every taint, or selects `ci-release`) is
   credential-free (`ci-release-build`, no token, no image pull Secret, only `emptyDir`, claim and image volumes and the executor
-  token) and selects `ci-release`; only a credential-free Pod is privileged or uses the host network, PID or IPC; no Pod mounts a
-  host path; every other Pod has the required node affinity `karpenter.sh/nodepool NotIn [ci-release, ci-docker, ci-sandboxes]`;
+  token), or is the sandbox pins' `propose` (variable `proposeOnOwnNode`: ServiceAccount `ci-release-propose` with the App key,
+  selecting `ci-release` and its own run label, with no token and no image pull Secret, tolerating only the `ci-release` taint and
+  the NoExecute defaults; the host access, host path and Secret rules still apply). A `ci-release-propose` Pod anywhere else,
+  `core-2c` included, is refused. A credential-free Pod selects `ci-release` and the node label
+  `node-restriction.kubernetes.io/ci-release-run` equal to its own Pod name
+  (`{{pod.name}}`; NodePool `ci-release` in terraform-env-opsp requires that label with `Exists`, so Karpenter starts a new
+  node per Pod, and a kubelet cannot write the label: each node runs one repository code Pod in its life); only a
+  credential-free Pod is privileged or uses the host network, PID or IPC; no Pod mounts a
+  host path; every other Pod but `propose` has the required node affinity `karpenter.sh/nodepool In [core-2c]` (an allowlist: core-2c runs
+  platform services only, while `general` runs Runway tenant apps) and tolerates only the core taint `opspresso.com/tier=core`
+  and the NoExecute defaults (a kubelet cannot change its taints, but can change its Pool label: node root on the untainted
+  `general` can relabel its node into the allowlist);
   a Secret volume goes only to the account in `secretReaders`; and no Pod reads a Secret through env or a projected volume, is
   placed by `nodeName`, or gets an ephemeral container. Policy `agent-release-workflows` keeps each Workflow there to
   `workflowTemplateRef` (name only) and `arguments` (parameters with `name`, `value` and `default` only and no double brace;
-  an update may add only `shutdown` or `suspend`). Policy
+  an update may add only `shutdown` or `suspend`, and a finished Workflow stays finished: `argo retry` would create the failed
+  Pods again under their names, on the node of the failed attempt, so use `argo resubmit`). Policy
   `agent-release-secret-stores` has a table of each release secrets role and its one SecretStore (`agent-release-secrets`:
   `agent-release/agent-release`; `agent-release-github-app`: `agent-release/agent-release-github-app`) and admits a store or
   generator that names a role of the table (every AWS role field of the External Secrets 2.15 CRDs; any role string that
@@ -168,8 +179,23 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   exact `ci.opspresso.com/` labels, takes the newest verify Workflow of the commit, and maps its phase to a fixed state and description
   (never `status.message`); the link uses only the checked namespace and name. Its `post` container alone mounts the App key
   (`secretReaders` of policy `agent-release-pods`) and posts with a one-repository `statuses: write` token that it revokes at the end.
-  `scripts/test.sh` runs both containers with stubs. No account but `ci-sensor` may create, update or patch a Workflow in a verify
+  A container with the App key is an init container (`post`, and `propose` below), and the main container of its Pod runs `true`
+  without a volume: Argo 4.1.6 copies the volume mounts of the main container, not those of init containers, into the wait
+  container (`addOutputArtifactsVolumes`). `scripts/test.sh` runs both containers with stubs. No account but `ci-sensor` may create, update or patch a Workflow in a verify
   namespace, and `ci-sensor` only creates (`scripts/ci_contract.py`).
+  `files/github_app.py` (ConfigMap `ci-github-app`, mounted at `/opt/ci`) holds the App calls of both App Workflows.
+- CronWorkflow `agent-forge-sandbox-pins` (with the App, daily, `concurrencyPolicy: Forbid`) runs WorkflowTemplate
+  `agent-forge-sandbox-pins`: `fetch` (`ci-release-fetch`, the read-only deploy key) archives main into claim `source`; `update`
+  (`ci-release-build` on `ci-release`) runs `pnpm update-sandbox` and writes the pin files and its report to claim `pins`; `propose`
+  (`ci-release-propose`, the App key) runs no repository code, on a new `ci-release` node of its own (the run label, as `update`).
+  Both claims were attached to the `update` node, where node root can write a crafted file system that the kernel of the next node
+  to mount the claim parses; the content checks do not cover that layer, so `propose` never mounts them on `core-2c`. Kernel
+  compromise of the `propose` node gives the App key (a residual). The Pod name is the run label value, at most 63 characters:
+  `scripts/ci_contract.py` checks the longest name (a resubmitted CronWorkflow child). For the content,
+  `propose` checks that the base commit is on main through the API and reads only fixed files that are regular, at most 1 MiB and
+  UTF-8 (opened with `O_NONBLOCK`, so a FIFO is refused at once). It never drops a person's commit on the bump branch
+  (`git push --force-with-lease`); when a commit there is not a bot's, the run changes nothing and fails, so the Workflow shows
+  it until a person merges the pull request or deletes the branch.
 - `charts/ci/files/<repository>-verify.yaml` are static, like the delivery templates. Each repository in `repositories`
   needs that file; the chart refuses a repository without one.
 

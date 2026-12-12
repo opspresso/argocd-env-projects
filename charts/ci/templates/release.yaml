@@ -9,8 +9,9 @@
 {{- if not (regexMatch "^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$" .Values.release.secretsRoleArn) }}{{ fail "release.secretsRoleArn must name role agent-release-secrets: policy agent-release-secret-stores pins that name" }}{{ end }}
 # The agent-forge release: Workflows of tagged main commits only (Sensor agent-forge-release), and the release
 # credentials. No pull request code runs here. The build step runs the tagged commit's Dockerfiles with a privileged
-# dind sidecar on NodePool ci-release and holds no credential; every other Pod keeps off the CI NodePools. Admission
-# policy agent-release-pods below enforces the placement of both. Argo CD keeps the namespace when the chart drops it.
+# dind sidecar on NodePool ci-release and holds no credential. The sandbox pins' propose holds the GitHub App key on a
+# new ci-release node of its own; every other Pod keeps off the CI NodePools. Admission policy agent-release-pods below
+# enforces the placement. Argo CD keeps the namespace when the chart drops it.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -180,8 +181,18 @@ spec:
     requests.cpu: "6"
     requests.memory: 12Gi
     limits.memory: 24Gi
+    {{- if include "ci.githubApp" . }}
+    # With the GitHub App, one sandbox pins run (update 1 CPU / 2Gi) and the small ci-status Pods share the Pod quota.
+    # Claims: the release's handoff (2Gi), and the pins' source and pins (1Gi each), plus room for one claim of a run
+    # whose claims are still being deleted. Without that room, Argo 4.1.6 can record a refused second claim as the first
+    # and fail the pins run (volume 'pins' not found). A run over the quota waits: Argo creates its Pod or claim when
+    # there is room.
+    persistentvolumeclaims: "4"
+    requests.storage: 6Gi
+    {{- else }}
     persistentvolumeclaims: "1"
     requests.storage: 2Gi
+    {{- end }}
     services.loadbalancers: "0"
     services.nodeports: "0"
 ---
@@ -255,12 +266,23 @@ their node-scoped credentials. So:
   taint, or selects ci-release) is credential-free: it runs as ci-release-build, mounts no ServiceAccount token, has no
   image pull Secret and no Secret but the executor token ci-release.service-account-token (Argo 4.1.6 mounts it as
   volume exec-sa-token into the init and wait containers). Its volumes are emptyDir, claims and images only.
-- A credential-free Pod selects NodePool ci-release, so repository code never runs on a node of another Pool.
+- A credential-free Pod selects NodePool ci-release, so repository code never runs on a node of another Pool. It also
+  selects the run label node-restriction.kubernetes.io/ci-release-run equal to its own name: Karpenter launches a new
+  node for that value, and a kubelet cannot write the label, so each node runs one repository code Pod in its life.
 - Only a credential-free Pod may be privileged or use the host's network, PID or IPC namespace. No Pod mounts a host
   path.
-- Every other Pod keeps off the CI NodePools (ci-release, ci-docker, ci-sandboxes) by required node affinity, so no Pod
-  with a credential runs on a node where repository code ran. The kubelet of a CI node can change its own Pool label,
-  so the taints above are the barrier: a Pod with a credential tolerates none of them.
+- Every other Pod runs only on NodePool core-2c by required node affinity (karpenter.sh/nodepool In), an allowlist that
+  excludes the CI Pools and NodePool general (Runway tenant apps), and tolerates only the core-2c taint. A kubelet can
+  change its own Pool label but not its taints, so the toleration rule keeps these Pods off every tainted Pool. NodePool
+  general has no taint: node root there can relabel its node into the allowlist (a residual).
+- One exception (proposeOnOwnNode): the sandbox pins' propose, ServiceAccount ci-release-propose with the GitHub App key,
+  selects NodePool ci-release and the run label equal to its own name, and tolerates only the ci-release taint and the
+  NoExecute defaults. It mounts the claims that the update step wrote with repository code on a ci-release node. Node
+  root there can write a crafted file system, which the kernel and the EBS CSI driver of the node that mounts the claim
+  parse, so that node must not be core-2c, which runs shared platform services. Its node runs nothing else; kernel
+  compromise of that node gives the App key (a residual). Like a credential-free Pod, it mounts no ServiceAccount token
+  and has no image pull Secret. A ci-release-propose Pod anywhere else, core-2c included, is refused. The host access,
+  host path, Secret and placement rules below hold for propose too.
 - A Secret volume other than the executor token goes only to the ServiceAccount that needs it. No container reads a
   Secret through env. A Pod is never placed on a node by name, and gets no ephemeral container.
 The executor token's only grant is Role ci-executor: create and patch WorkflowTaskResults in this namespace, which
@@ -290,19 +312,29 @@ spec:
         : (has(t.operator) && t.operator == 'Exists')))
         || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
         && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release')
-    - name: offCiNodes
+    # The NodePools that run platform services only: no repository code, no CI and no Runway tenant app.
+    - name: trustedPools
+      expression: "['core-2c']"
+    - name: onTrustedPool
       expression: >-
         has(object.spec.affinity) && has(object.spec.affinity.nodeAffinity)
         && has(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution)
         && size(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms) > 0
         && object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms.all(term,
-        has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'NotIn'
-        && has(e.values) && ['ci-release', 'ci-docker', 'ci-sandboxes'].all(p, p in e.values)))
+        has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'In'
+        && has(e.values) && size(e.values) > 0 && e.values.all(p, p in variables.trustedPools)))
+    # Only the taint of core-2c, and the NoExecute defaults that admission adds to every Pod. A kubelet cannot change its
+    # own taints, so this keeps a Pod with a credential off every tainted Pool, also off a node that relabels itself.
+    - name: coreTolerationsOnly
+      expression: >-
+        !has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
+        && ((t.key == 'opspresso.com/tier' && has(t.value) && t.value == 'core' && (!has(t.operator) || t.operator == 'Equal'))
+        || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute')))
     - name: executorToken
       expression: "'ci-release.service-account-token'"
     # The Secrets of this namespace and the ServiceAccounts that may mount them.
     - name: secretReaders
-      expression: "{'release-checkout-agent-forge': ['ci-release-gate']{{ if include "ci.status" . }}, 'release-github-app': ['ci-status']{{ end }}}"
+      expression: "{'release-checkout-agent-forge': ['ci-release-gate'{{ if include "ci.githubApp" . }}, 'ci-release-fetch'{{ end }}]{{ if include "ci.githubApp" . }}, 'release-github-app': ['ci-status', 'ci-release-propose']{{ end }}}"
     - name: credentialFree
       expression: >-
         has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-build'
@@ -314,6 +346,24 @@ spec:
       expression: >-
         has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
         && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release'
+    # A node of its own: NodePool ci-release requires the run label (operator Exists), Karpenter launches a node with the
+    # value that the Pod selects, and a kubelet cannot write that label. The Pod name is unique, so is the node.
+    - name: ownNode
+      expression: >-
+        has(object.spec.nodeSelector) && 'node-restriction.kubernetes.io/ci-release-run' in object.spec.nodeSelector
+        && object.spec.nodeSelector['node-restriction.kubernetes.io/ci-release-run'] == object.metadata.name
+    # The one Pod with a credential on a CI node: the sandbox pins' propose (the GitHub App key), on a new ci-release node
+    # of its own, without a ServiceAccount token or an image pull Secret, tolerating only the ci-release taint and the
+    # NoExecute defaults.
+    - name: proposeOnOwnNode
+      expression: >-
+        has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-propose'
+        && variables.onRelease && variables.ownNode
+        && has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false
+        && (!has(object.spec.imagePullSecrets) || object.spec.imagePullSecrets.size() == 0)
+        && (!has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
+        && ((t.key == 'opspresso.com/ci-release' && has(t.value) && t.value == 'true' && (!has(t.operator) || t.operator == 'Equal'))
+        || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute'))))
     - name: hostAccess
       expression: >-
         (has(object.spec.hostNetwork) && object.spec.hostNetwork) || (has(object.spec.hostPID) && object.spec.hostPID)
@@ -322,14 +372,30 @@ spec:
         || (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext)
         && has(c.securityContext.privileged) && c.securityContext.privileged))
   validations:
-    - expression: "!variables.mayRunOnCiNodes || variables.credentialFree"
+    - expression: "!variables.mayRunOnCiNodes || variables.credentialFree || variables.proposeOnOwnNode"
       message: >-
         A Pod that may run on a CI node runs as ci-release-build, without a ServiceAccount token or an image pull Secret,
-        with emptyDir, claim and image volumes and the executor token only.
-    - expression: "variables.credentialFree || variables.offCiNodes"
-      message: Every other Pod here keeps off NodePools ci-release, ci-docker and ci-sandboxes by required node affinity.
+        with emptyDir, claim and image volumes and the executor token only. The one exception is the sandbox pins'
+        propose (ci-release-propose) on a new ci-release node of its own, tolerating only the ci-release taint.
+    - expression: "variables.credentialFree || variables.onTrustedPool || variables.proposeOnOwnNode"
+      message: >-
+        Every other Pod here runs only on NodePool core-2c by required node affinity (karpenter.sh/nodepool In), or is
+        the sandbox pins' propose on a new ci-release node of its own.
+    - expression: "variables.credentialFree || variables.coreTolerationsOnly || variables.proposeOnOwnNode"
+      message: >-
+        Every other Pod here tolerates only the core-2c taint (opspresso.com/tier=core) and the NoExecute defaults
+        node.kubernetes.io/not-ready and unreachable, or is the sandbox pins' propose on a new ci-release node of its own.
+    - expression: >-
+        !has(object.spec.serviceAccountName) || object.spec.serviceAccountName != 'ci-release-propose' || variables.proposeOnOwnNode
+      message: >-
+        A ci-release-propose Pod here runs only on a new ci-release node of its own, without a ServiceAccount token or an
+        image pull Secret, tolerating only the ci-release taint and the NoExecute defaults.
     - expression: "!variables.credentialFree || variables.onRelease"
       message: A credential-free Pod here selects NodePool ci-release.
+    - expression: "!variables.credentialFree || variables.ownNode"
+      message: >-
+        A credential-free Pod here selects a node of its own: node-restriction.kubernetes.io/ci-release-run equal to its
+        Pod name.
     - expression: "!variables.hostAccess || variables.credentialFree"
       message: Only a credential-free Pod here is privileged or uses the host's network, PID or IPC namespace.
     - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
@@ -405,6 +471,14 @@ spec:
         && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
         : !has(oldObject.spec.arguments)))
       message: A Workflow here keeps its template and arguments.
+    # A finished Workflow stays finished. argo retry resets the failed nodes and creates their Pods again under the same
+    # names, so a repository code Pod would select the node of its failed attempt (policy agent-release-pods, ownNode).
+    # argo resubmit makes a new Workflow with new Pod names.
+    - expression: >-
+        request.operation == 'CREATE' || !has(oldObject.status) || !has(oldObject.status.phase)
+        || !(oldObject.status.phase in ['Succeeded', 'Failed', 'Error'])
+        || (has(object.status) && has(object.status.phase) && object.status.phase == oldObject.status.phase)
+      message: A finished Workflow here stays finished. Run it again with argo resubmit, not argo retry.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
