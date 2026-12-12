@@ -21,8 +21,9 @@
 {{- end }}
 
 {{- /* The Pod template of every Sensor: ServiceAccount ci-sensor, non-root, no privilege. */}}
+{{- /* The Pod of a Sensor that runs as ServiceAccount <context>. */}}
 {{- define "ci.sensorTemplate" -}}
-serviceAccountName: ci-sensor
+serviceAccountName: {{ . }}
 metadata:
   labels:
     ci.opspresso.com/role: sensor
@@ -39,6 +40,21 @@ container:
     allowPrivilegeEscalation: false
     capabilities:
       drop: [ALL]
+{{- end }}
+
+{{- /* Commit status argo/verify (templates/status.yaml): with the release, when both App IDs are set. */}}
+{{- define "ci.status" -}}
+{{- if and (include "ci.release" .) .Values.githubApp.id .Values.githubApp.installationId }}true{{ end }}
+{{- end }}
+
+{{- /* Required node affinity off the CI NodePools, for a Pod that holds a credential (charts/ci README, "릴리즈"). */}}
+{{- define "ci.offCiNodes" -}}
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: karpenter.sh/nodepool, operator: NotIn, values: [ci-release, ci-docker, ci-sandboxes]}
 {{- end }}
 
 {{- define "ci.kubernetesCheck" -}}

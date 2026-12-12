@@ -228,7 +228,9 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
 - executor token(`ci-release.service-account-token`)은 Argo 4.1.6이 build Pod의 init·wait container에도 mount합니다. 이 token의 권한은 이 namespace의 WorkflowTaskResult create·patch뿐입니다.
   - `ci-release` 노드의 root는 이 token으로 어떤 릴리즈 Workflow의 step 결과든 바꿔 보고할 수 있습니다. policy `agent-ci-task-results`는 그 결과의 `{{`·`}}`와 output artifact를 거부합니다.
   - 그래서 step 출력을 읽는 step은 없습니다. 모든 step은 태그를 Workflow parameter에서 받고, build는 gate가 claim에 쓴 소스와 commit을 씁니다. build는 자기 image를 어차피 제어합니다.
-- 자격 증명은 SecretStore `agent-release`로만 읽습니다. 이 store는 역할 `agent-release-secrets`로 Secrets Manager `/agent-release/checkout-agent-forge`만 읽습니다(terraform-env-opsp).
+- 자격 증명은 비밀값마다 다른 SecretStore로 읽습니다. 각 store의 역할(terraform-env-opsp)은 그 비밀값 하나만 읽습니다.
+  - SecretStore `agent-release`: 역할 `agent-release-secrets`, Secrets Manager `/agent-release/checkout-agent-forge`
+  - SecretStore `agent-release-github-app`(commit status와 함께 렌더링): 역할 `agent-release-github-app`, `/agent-release/github-app-key`
   ClusterSecretStore `secrets-manager`는 이 namespace를 허용하지 않습니다. 이 경로는 그 store의 `/k8s/*` 밖에 있습니다.
 - **trust의 한계:** 역할 `agent-release-secrets`의 trust는 External Secrets controller의 역할(`pod-role--external-secrets`)입니다. 그래서 trust는 SecretStore를 구분하지 못합니다.
   controller가 처리하는 어느 namespace의 SecretStore든 이 역할을 지정할 수 있습니다.
@@ -237,10 +239,12 @@ docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -
     - AppProject `projects`: `app-*` namespace의 모든 namespaced 종류
     - Argo CD local account `mcp`: 모든 project에서 application을 만들고 sync합니다.
     - cluster admin
-  - admission policy `agent-release-secret-stores`는 위 주체 모두에 적용됩니다. controller가 이 역할을 assume하게 하는 객체를 `agent-release`의 SecretStore로만 허용합니다.
+  - admission policy `agent-release-secret-stores`는 위 주체 모두에 적용됩니다. 표 `storeOf`가 역할마다 그 역할을 쓸 수 있는 SecretStore 하나(namespace/이름)를 정합니다.
+    `agent-release-secrets`는 `agent-release/agent-release`, `agent-release-github-app`은 `agent-release/agent-release-github-app`이고, 그 store도 다른 역할 없이 그 역할 하나만 가져야 합니다.
+    새 역할은 표에 한 줄만 더합니다.
     - 확인하는 필드는 External Secrets 2.15 CRD의 AWS 역할 필드 전부입니다: store의 `provider.aws.role`·`additionalRoles`, generator `ECRAuthorizationToken`·`STSSessionToken`의 `role`, `ClusterGenerator`의 같은 두 spec.
-    - ClusterSecretStore, 다른 namespace의 SecretStore, 이 역할을 쓰는 generator는 거부합니다.
-    - 역할 문자열에 역할 이름이 들어 있으면(대소문자, partition, path, 앞뒤 공백·줄바꿈과 무관) 이 역할로 봅니다. `release.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
+    - ClusterSecretStore, 표에 없는 store, 이 역할을 쓰는 generator는 거부합니다.
+    - 역할 문자열에 역할 이름이 들어 있으면(대소문자, partition, path, 앞뒤 공백·줄바꿈과 무관) 이 역할로 봅니다. `release.secretsRoleArn`이나 `githubApp.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
     - 이 policy는 릴리즈 mode와 관계없이 항상 렌더링합니다. 릴리즈를 꺼도 IAM 역할과 그 trust는 남기 때문입니다.
   - `scripts/ci_contract.py`도 이 chart가 SecretStore를 `agent-release`에만 두는지 검사합니다.
 - 이 namespace의 checkout key는 `agent-ci-docker`의 key와 다른 읽기 전용 deploy key입니다(`/agent-release/checkout-agent-forge`).
@@ -279,6 +283,73 @@ kubectl -n agent-ci-docker get workflows \
 `ci.opspresso.com/sha` label은 controller가 template의 `labelsFrom`으로 붙이고, Workflow `metadata`에 같은 label이 있어도 덮어씁니다.
 다만 `templateReferencing: Strict`도 Workflow의 `spec.workflowMetadata`는 바꿀 수 있게 하므로, 이 label을 믿을 수 있는 근거는 권한입니다.
 `agent-ci`와 `agent-ci-docker`에서 Workflow를 만드는 ServiceAccount는 `ci-sensor`뿐이고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
+
+### commit status `argo/verify`
+
+GitHub App의 ID 두 개(`githubApp.id`, `githubApp.installationId`)가 있으면 verify 결과를 PR의 commit status `argo/verify`로 보고합니다.
+릴리즈가 렌더링될 때만 동작합니다. App 개인 키가 `agent-release`에만 있기 때문입니다.
+App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.secretsRoleArn`(`agent-release-github-app`, terraform-env-opsp)으로 읽습니다.
+그 역할과 Secrets Manager `/agent-release/github-app-key`가 있어야 합니다. 키는 `scripts/agent-release-app-key.sh <PEM 파일>`로 넣습니다.
+
+| 단계 | 위치 | 하는 일 | 권한 |
+| --- | --- | --- | --- |
+| EventSource `ci-workflows` | `agent-ci` | `agent-ci`·`agent-ci-docker`의 verify Workflow가 시작할 때와 끝날 때 ADD 이벤트를 하나씩 받습니다. | `ci-watch`: 두 namespace의 workflows get·list·watch |
+| Sensor `ci-status` | `agent-ci` | 이벤트마다 Workflow `ci-status`를 만듭니다. verify Workflow 하나에 두 개입니다. | `ci-status-sensor`: `agent-release`의 workflows create |
+| Workflow `ci-status` | `agent-release` | verify Workflow를 다시 읽고 commit status를 게시합니다. | `ci-status`: 두 namespace의 workflows get·list, App 개인 키 |
+
+- EventSource의 두 source는 label selector로 verify Workflow만 봅니다. Argo Events 1.9는 `filter.labels`를 informer의 list·watch selector로 씁니다.
+  그래서 API server는 Workflow가 selector에 처음 맞을 때 ADD를 한 번 보냅니다.
+  - `<namespace>-started`: controller가 첫 reconcile에서 `ci.opspresso.com/pipeline=verify` label을 붙일 때
+  - `<namespace>-completed`: controller가 끝난 Workflow에 `workflows.argoproj.io/completed=true`를 붙일 때. retry한 Workflow가 다시 끝나면 한 번 더 보냅니다.
+  - UPDATE는 받지 않습니다. 그래서 verify Workflow 하나가 EventBus에 남기는 것은 이벤트 두 개(각각 그때의 Workflow 객체 하나, 2026-12 기준 최대 약 57 KB)뿐입니다.
+    UPDATE를 받으면 Workflow가 바뀔 때마다(agent-forge verify에서 17번 이상) 이전 객체와 새 객체를 함께 보냅니다.
+- Sensor는 이벤트의 namespace, Workflow 이름, `sha` argument만 넘깁니다. 각 값은 `{`·`}`가 들어갈 수 없는 고정 패턴의 filter를 통과해야 합니다.
+  `repo` argument와 `workflowTemplateRef`는 그 namespace에 설정된 저장소(`owner/name`, `<name>-verify`) 중 하나와 정확히 같아야 합니다.
+- `read` init container가 다음을 확인하고 게시할 상태를 정합니다. 하나라도 맞지 않으면 아무것도 게시하지 않고 실패합니다.
+  1. Workflow의 `repo` argument가 이 chart의 저장소이고, Workflow가 그 저장소의 namespace에 있습니다.
+  2. `spec.workflowTemplateRef`가 정확히 `{name: <저장소>-verify}`입니다.
+  3. `sha` argument가 Sensor가 넘긴 commit과 같습니다.
+  4. `ci.opspresso.com/` label이 template이 붙이는 `repo`·`pipeline: verify`·`sha` 세 개와 정확히 같습니다.
+- 같은 commit의 verify Workflow 중 가장 나중에 만든 Workflow의 현재 phase를 게시합니다. 이전 실행의 결과가 새 실행의 결과를 덮어쓰지 않습니다.
+
+  | phase | state | description |
+  | --- | --- | --- |
+  | `Succeeded` | `success` | Verify passed |
+  | `Failed` | `failure` | Verify failed |
+  | `Error` | `error` | Verify could not finish |
+  | 그 밖(`Pending`, `Running`, 없음) | `pending` | Verify has not finished |
+
+  description은 이 고정 문구만 씁니다. Workflow의 `status.message`처럼 step이 바꿀 수 있는 글은 GitHub에 가지 않습니다.
+  `target_url`은 `githubApp.workflowsUrl`(Argo Workflows UI, SSO 필요)과 확인한 namespace·Workflow 이름으로만 만듭니다.
+- Workflow `ci-status`는 commit마다 mutex `ci-status-<sha>`를 잡습니다. 같은 commit의 상태는 이벤트 순서대로 하나씩 게시합니다.
+- `post` container만 App 개인 키(`release-github-app`)를 mount하고, `read` container만 Kubernetes token(`kube-api`)을 mount합니다.
+  `post`는 App JWT(5분)로 그 저장소 하나에 `statuses: write`만 가진 installation token을 받고, 게시한 뒤 실패해도 token을 폐기합니다.
+  key와 token은 명령줄 인자와 로그에 나오지 않습니다.
+- 세 Pod 모두 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
+  admission policy `agent-release-pods`는 App 개인 키를 `ci-status`에만 허용합니다.
+
+- Workflow `ci-status`는 성공하면 10분, 실패하면 3일(EventBus stream의 `maxAge`와 같음) 뒤 지워집니다.
+  하루 약 14개(verify 약 7개 × 2, 2026-12 기준)이므로 남는 수는 controller의 `retentionPolicy`(completed·failed 각 1000)보다 훨씬 적습니다.
+
+**상태가 갱신되지 않는 경우:** 다음 경우 commit status가 마지막 값(`pending`)에 머물거나 아예 없습니다.
+required check는 통과하지 않으므로 merge는 막힙니다(fail-closed).
+
+- EventSource가 다시 시작하기 전에 만든 verify Workflow: EventSource는 자기가 시작하기 전에 만든 Workflow의 이벤트를 버립니다(`afterStart: true`).
+  그래서 재시작 전에 시작해 재시작 뒤에 끝난 Workflow는 결과가 게시되지 않습니다. 재시작이 남은 Workflow를 모두 다시 게시하지 않게 하려는 선택입니다.
+  verify Workflow는 7~14일 남으므로 재시작마다 Workflow `ci-status`가 수십 개 생깁니다.
+- Workflow `ci-status`가 실패한 경우: GitHub API 오류가 재시도 3번 뒤에도 계속되면 실패합니다. 실패한 Workflow는 3일 남습니다.
+  `kubectl -n agent-release get workflows -l ci.opspresso.com/pipeline=status`로 확인합니다.
+- retry한 verify Workflow: 다시 끝날 때 결과를 게시하지만, retry가 시작할 때 `pending`으로 바꾸지는 않습니다.
+
+복구: verify Workflow를 다시 실행하거나, 다음 명령으로 상태를 다시 게시합니다. Workflow `ci-status`는 그 commit의 최신 verify Workflow를 다시 읽습니다.
+
+```bash
+# verify Workflow 찾기
+kubectl -n <agent-ci 또는 agent-ci-docker> get workflows -l ci.opspresso.com/sha=<commit>
+# 상태 다시 게시
+argo submit -n agent-release --from workflowtemplate/ci-status \
+  -p namespace=<verify namespace> -p name=<verify Workflow> -p sha=<commit>
+```
 
 ## 저장소 연결
 
@@ -326,6 +397,7 @@ argocd-env-addons가 이 chart를 배포합니다.
   `apiServer.cidrs`, `scratchRegistry`는 argocd-env-addons `env/eks-demo.yaml`에서 `helm.valuesObject`로 받습니다.
   namespace `agent-ci`는 `CreateNamespace=true`로 만들고, label `pod-security.kubernetes.io/enforce: baseline`은 `managedNamespaceMetadata`가 붙입니다.
   릴리즈 값 `release.registry`, `release.secretsRoleArn`도 같은 방법으로 받습니다([릴리즈](#릴리즈)).
+  commit status 값 `githubApp.id`, `githubApp.installationId`, `githubApp.secretsRoleArn`, `githubApp.workflowsUrl`도 같은 방법으로 받습니다([commit status](#commit-status-argoverify)).
 - namespace `agent-ci-docker`, `agent-ci-forge`, `agent-release`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
   Argo CD가 지우지 않습니다.
 - AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`·`agent-release`와 ValidatingAdmissionPolicy·

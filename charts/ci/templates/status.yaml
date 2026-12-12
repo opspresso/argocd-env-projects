@@ -1,0 +1,300 @@
+{{- if include "ci.status" . }}
+{{- if not (regexMatch "^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-github-app$" .Values.githubApp.secretsRoleArn) }}{{ fail "githubApp.secretsRoleArn must name role agent-release-github-app: policy agent-release-secret-stores pins that name" }}{{ end }}
+{{- $ns := .Values.release.namespace }}
+{{- $region := index (splitList "." .Values.release.registry) 3 }}
+{{- $verify := list .Release.Namespace }}
+{{- if include "ci.docker" . }}{{ $verify = append $verify .Values.docker.namespace }}{{ end }}
+{{- /* The repositories (owner/name) whose verify Workflows run in each namespace. */}}
+{{- $repos := dict }}
+{{- range .Values.repositories }}
+{{- $repoNs := include "ci.repoNamespace" (dict "root" $ "repo" .) }}
+{{- $_ := set $repos $repoNs (append (get $repos $repoNs | default list) (printf "%s/%s" .owner .name)) }}
+{{- end }}
+{{- /*
+Commit status argo/verify for every repository: EventSource ci-workflows sees each verify Workflow start and complete,
+Sensor ci-status then starts Workflow ci-status (files/ci-status.yaml) in the release namespace, and that Workflow
+re-reads the Workflow and posts its state with a one-repository GitHub App token. Nothing here holds the App key: it
+stays in the release namespace, on nodes where no repository code runs.
+*/}}
+# The settings of Workflow ci-status (configMapKeyRef).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-status-settings
+  namespace: {{ $ns }}
+data:
+  github-app-id: {{ .Values.githubApp.id | toString | quote }}
+  github-app-installation-id: {{ .Values.githubApp.installationId | toString | quote }}
+  # owner/name=namespace of each verify WorkflowTemplate; ci-status posts only for a Workflow of these.
+  repositories: {{ range $i, $repo := .Values.repositories }}{{ if $i }} {{ end }}{{ $repo.owner }}/{{ $repo.name }}={{ include "ci.repoNamespace" (dict "root" $ "repo" $repo) }}{{ end }}
+  workflows-url: {{ .Values.githubApp.workflowsUrl | quote }}
+---
+# The store of the App private key alone: role agent-release-github-app reads that secret only, and policy
+# agent-release-secret-stores admits the role in this store only. The checkout key stays in store agent-release.
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: agent-release-github-app
+  namespace: {{ $ns }}
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: {{ $region | quote }}
+      role: {{ .Values.githubApp.secretsRoleArn | quote }}
+---
+# The App private key (Workflow ci-status only, admission policy agent-release-pods).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: release-github-app
+  namespace: {{ $ns }}
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: agent-release-github-app
+  target:
+    name: release-github-app
+  data:
+    - secretKey: key
+      remoteRef:
+        key: {{ required "githubApp.privateKeyKey is required" .Values.githubApp.privateKeyKey | quote }}
+---
+# ci-status reads the verify Workflows (its init container, from volume kube-api) and mounts the App key (its post
+# container). The two never share a container.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-status
+  namespace: {{ $ns }}
+automountServiceAccountToken: false
+{{- range $verify }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-status
+  namespace: {{ . }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-status
+  namespace: {{ . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-status
+subjects:
+  - kind: ServiceAccount
+    name: ci-status
+    namespace: {{ $ns }}
+---
+# ci-watch runs EventSource ci-workflows: it watches the verify Workflows, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-watch
+  namespace: {{ . }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-watch
+  namespace: {{ . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-watch
+subjects:
+  - kind: ServiceAccount
+    name: ci-watch
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-watch
+---
+# ci-status-sensor runs Sensor ci-status: it creates Workflows in the release namespace, and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-status-sensor
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-status-sensor
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-status-sensor
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-status-sensor
+subjects:
+  - kind: ServiceAccount
+    name: ci-status-sensor
+    namespace: {{ .Release.Namespace }}
+---
+{{- /*
+Two events for each verify Workflow, and no other. The controller labels a verify Workflow at its first reconcile
+(workflowMetadata: ci.opspresso.com/pipeline=verify) and sets workflows.argoproj.io/completed=true when it ends. Argo
+Events 1.9 makes filter.labels the label selector of the informer's list and watch, so the API server sends an ADD when
+a Workflow starts to match: source <namespace>-started once at the first reconcile, <namespace>-completed once at the
+end (again after a retry ends). An ADD carries the object only, with no oldBody, and no UPDATE goes through the bus.
+afterStart drops an ADD whose Workflow was created before the EventSource started: a restart reposts nothing, and a
+Workflow that runs across a restart gets no new status. Its status stays as it was (pending, or none), so the
+required check stays unmet until someone posts it (charts/ci README, "커밋 상태").
+*/}}
+apiVersion: argoproj.io/v1alpha1
+kind: EventSource
+metadata:
+  name: ci-workflows
+spec:
+  eventBusName: default
+  template:
+    serviceAccountName: ci-watch
+    metadata:
+      labels:
+        ci.opspresso.com/role: eventsource
+    {{- include "ci.offCiNodes" . | nindent 4 }}
+    securityContext:
+      runAsUser: 9731
+      runAsGroup: 9731
+      runAsNonRoot: true
+      seccompProfile: {type: RuntimeDefault}
+    container:
+      resources:
+        requests: {cpu: 10m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+  resource:
+    {{- range $verify }}
+    {{- if hasKey $repos . }}
+    {{- $namespace := . }}
+    {{- range list "started" "completed" }}
+    {{ $namespace }}-{{ . }}:
+      namespace: {{ $namespace }}
+      group: argoproj.io
+      version: v1alpha1
+      resource: workflows
+      eventTypes: [ADD]
+      filter:
+        afterStart: true
+        labels:
+          - {key: ci.opspresso.com/pipeline, operation: "==", value: verify}
+          {{- if eq . "completed" }}
+          - {key: workflows.argoproj.io/completed, operation: "==", value: "true"}
+          {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+---
+{{- /*
+The event is a hint, as the webhook payload is: the Sensor passes the namespace and name of the verify Workflow and the
+commit of its arguments, each through an anchored filter that cannot match a brace, and Workflow ci-status re-reads the
+Workflow and checks that ci-sensor made it. The repository argument and the template must be exactly one of the
+repositories of that namespace; no label or other text of the Workflow reaches a parameter.
+*/}}
+apiVersion: argoproj.io/v1alpha1
+kind: Sensor
+metadata:
+  name: ci-status
+spec:
+  eventBusName: default
+  template:
+    {{- include "ci.sensorTemplate" "ci-status-sensor" | nindent 4 }}
+    {{- include "ci.offCiNodes" . | nindent 4 }}
+  # A dependency name is a name in the conditions expression of its trigger: letters and digits only.
+  dependencies:
+    {{- range list "started" "completed" }}
+    {{- $dependency := . }}
+    {{- range $i, $namespace := $verify }}
+    {{- if hasKey $repos $namespace }}
+    - name: {{ $dependency }}{{ $i }}
+      eventSourceName: ci-workflows
+      eventName: {{ $namespace }}-{{ $dependency }}
+      filters:
+        data:
+          - {path: type, type: string, value: ["^ADD$"]}
+          - {path: body.metadata.namespace, type: string, value: [{{ printf "^%s$" $namespace | quote }}]}
+          - {path: body.metadata.name, type: string, value: ["^[a-z0-9][a-z0-9-]{0,252}$"]}
+          - path: "body.spec.arguments.parameters.#(name==\"repo\").value"
+            type: string
+            value:
+              {{- range get $repos $namespace }}
+              - {{ printf "^%s$" (regexQuoteMeta .) | quote }}
+              {{- end }}
+          - path: body.spec.workflowTemplateRef.name
+            type: string
+            value:
+              {{- range get $repos $namespace }}
+              - {{ printf "^%s-verify$" (regexQuoteMeta (base .)) | quote }}
+              {{- end }}
+          - {path: "body.spec.arguments.parameters.#(name==\"sha\").value", type: string, value: ["^[0-9a-f]{40}$"]}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+  triggers:
+    {{- range list "started" "completed" }}
+    {{- $dependency := . }}
+    {{- range $i, $namespace := $verify }}
+    {{- if hasKey $repos $namespace }}
+    - template:
+        name: ci-status-{{ $dependency }}-{{ $namespace }}
+        conditions: {{ $dependency }}{{ $i }}
+        k8s:
+          operation: create
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: ci-status-
+                namespace: {{ $ns }}
+              spec:
+                workflowTemplateRef:
+                  name: ci-status
+                arguments:
+                  parameters:
+                    - {name: namespace, value: ""}
+                    - {name: name, value: ""}
+                    - {name: sha, value: ""}
+          parameters:
+            - src: {dependencyName: {{ $dependency }}{{ $i }}, dataKey: body.metadata.namespace}
+              dest: spec.arguments.parameters.0.value
+            - src: {dependencyName: {{ $dependency }}{{ $i }}, dataKey: body.metadata.name}
+              dest: spec.arguments.parameters.1.value
+            - src: {dependencyName: {{ $dependency }}{{ $i }}, dataKey: "body.spec.arguments.parameters.#(name==\"sha\").value"}
+              dest: spec.arguments.parameters.2.value
+      retryStrategy:
+        steps: 3
+        duration: 2s
+        factor: 2
+    {{- end }}
+    {{- end }}
+    {{- end }}
+{{- end }}

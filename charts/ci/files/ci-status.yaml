@@ -1,0 +1,194 @@
+# Commit status argo/verify. Sensor ci-status (in agent-ci) creates this Workflow when a verify Workflow starts and when it
+# completes, and passes its namespace, name and commit. The event is a hint: the read container re-reads the verify
+# Workflows of that commit, takes the newest, and the post container reports its current state on the commit. The
+# description comes from a fixed text for each state and the link from the checked namespace and name: no text that a
+# Workflow step can write reaches GitHub.
+#
+# Credentials: ci-status reads Workflows in the verify namespaces (volume kube-api, read container only) and is the only
+# account that mounts the GitHub App key (post container only; admission policy agent-release-pods). The post container
+# gets an installation token for one repository with statuses: write, and revokes it when it ends. Nothing here reads a
+# step output: a build node of this namespace can write task results.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: ci-status
+  namespace: agent-release
+spec:
+  entrypoint: post
+  serviceAccountName: ci-status
+  automountServiceAccountToken: false
+  executor:
+    serviceAccountName: ci-release
+  activeDeadlineSeconds: 600
+  arguments:
+    parameters:
+      - name: namespace
+      - name: name
+      - name: sha
+  # The statuses of one commit are posted one at a time, in the order of the events: a run that read an older phase never
+  # posts after a run that read a newer one. (A semaphore here would block every commit behind one that waits for its
+  # mutex.) A burst beyond the namespace quota waits for it; Argo creates the Pods when there is room.
+  synchronization:
+    mutexes:
+      - name: "ci-status-{{workflow.parameters.sha}}"
+  # Two runs a verify Workflow (about 14 a day in December 2026). A run that posted leaves in 10 minutes: the status on
+  # GitHub is its record. A failed run stays 3 days, as long as the events in the EventBus stream, to find a lost status.
+  # At most about 45 runs stay, far below the controller's retentionPolicy (completed 1000, failed 1000).
+  ttlStrategy:
+    secondsAfterSuccess: 600
+    secondsAfterFailure: 259200
+  podGC:
+    strategy: OnPodCompletion
+  workflowMetadata:
+    labels:
+      ci.opspresso.com/pipeline: status
+  podMetadata:
+    labels:
+      ci.opspresso.com/role: status
+  securityContext:
+    runAsUser: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    fsGroup: 65534
+    seccompProfile: {type: RuntimeDefault}
+  templates:
+    - name: post
+      # A failed read (a Workflow the controller has not labelled yet) or a failed post runs again.
+      retryStrategy:
+        limit: 3
+        retryPolicy: Always
+        backoff: {duration: 15s, factor: 2}
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      # A Pod with a credential never runs on a node where repository code ran (admission policy agent-release-pods).
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: karpenter.sh/nodepool, operator: NotIn, values: [ci-release, ci-docker, ci-sandboxes]}
+      volumes:
+        - name: work
+          emptyDir: {}
+        # The in-cluster config layout of ci-status: a one-hour token, the cluster CA and the namespace.
+        - name: kube-api
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+              - downwardAPI: {items: [{path: namespace, fieldRef: {apiVersion: v1, fieldPath: metadata.namespace}}]}
+        - name: github-app
+          secret:
+            secretName: release-github-app
+            defaultMode: 0440
+      initContainers:
+        # Decides what to post: the state of the newest verify Workflow of the commit that ci-sensor made.
+        - name: read
+          image: alpine/k8s:1.37.1
+          command: [bash, -euo, pipefail, -c]
+          args:
+            - |
+              # REPOSITORIES: "owner/name=namespace" for each repository; a verify Workflow is one of these only.
+              grep -Eqx '[0-9a-f]{40}' <<<"$SHA" || { echo "sha is not a full commit SHA"; exit 1; }
+              grep -Eqx '[a-z0-9][a-z0-9-]{0,252}' <<<"$NAME" || { echo "name is not a Workflow name"; exit 1; }
+              kubectl get workflows.argoproj.io --namespace="$NAMESPACE" "$NAME" --output=json > /tmp/workflow.json
+              # A verify Workflow of this commit: made from <name>-verify of a listed repository in its namespace,
+              # with the commit in its arguments and in its labels, and exactly the labels its template sets.
+              CHECK='
+                ($repositories | split(" ") | map(split("=") | {key: .[0], value: .[1]}) | from_entries) as $listed
+                | (.spec.arguments.parameters // [] | map({key: .name, value: .value}) | from_entries) as $args
+                | ($args.repo // "") as $repo | ($repo | split("/") | last) as $name
+                | select($listed[$repo] == .metadata.namespace and .metadata.namespace == $namespace)
+                | select(.spec.workflowTemplateRef == {name: ($name + "-verify")})
+                | select($args.sha == $sha)
+                | select(.metadata.name | test("^[a-z0-9][a-z0-9-]{0,252}$"))
+                | select(.metadata.labels // {} | with_entries(select(.key | startswith("ci.opspresso.com/")))
+                  == {"ci.opspresso.com/repo": $name, "ci.opspresso.com/pipeline": "verify", "ci.opspresso.com/sha": $sha})'
+              jq -e --arg repositories "$REPOSITORIES" --arg namespace "$NAMESPACE" --arg sha "$SHA" "$CHECK" \
+                /tmp/workflow.json > /dev/null || { echo "$NAMESPACE/$NAME is not a verify Workflow of $SHA"; exit 1; }
+              name=$(jq -r '.spec.arguments.parameters[] | select(.name == "repo") | .value | split("/") | last' /tmp/workflow.json)
+              kubectl get workflows.argoproj.io --namespace="$NAMESPACE" --output=json \
+                --selector="ci.opspresso.com/repo=$name,ci.opspresso.com/pipeline=verify,ci.opspresso.com/sha=$SHA" > /tmp/workflows.json
+              # The newest of them decides; an older run never overwrites a newer one.
+              jq -e --arg repositories "$REPOSITORIES" --arg namespace "$NAMESPACE" --arg sha "$SHA" --arg url "$WORKFLOWS_URL" "
+                [.items[] | $CHECK] | sort_by(.metadata.creationTimestamp, .metadata.name) | last // empty
+                | (.status.phase // \"\") as \$phase
+                | {
+                    repository: (.spec.arguments.parameters[] | select(.name == \"repo\") | .value),
+                    sha: \$sha,
+                    state: ({Succeeded: \"success\", Failed: \"failure\", Error: \"error\"}[\$phase] // \"pending\"),
+                    description: ({Succeeded: \"Verify passed\", Failed: \"Verify failed\", Error: \"Verify could not finish\"}[\$phase]
+                      // \"Verify has not finished\"),
+                    target_url: (if \$url == \"\" then null else \"\(\$url)/workflows/\(.metadata.namespace)/\(.metadata.name)\" end)
+                  }" /tmp/workflows.json > /work/status.json || { echo "no verify Workflow of $SHA is listed"; exit 1; }
+              jq -c . /work/status.json
+          env:
+            - {name: NAMESPACE, value: "{{workflow.parameters.namespace}}"}
+            - {name: NAME, value: "{{workflow.parameters.name}}"}
+            - {name: SHA, value: "{{workflow.parameters.sha}}"}
+            - {name: REPOSITORIES, valueFrom: {configMapKeyRef: {name: ci-status-settings, key: repositories}}}
+            - {name: WORKFLOWS_URL, valueFrom: {configMapKeyRef: {name: ci-status-settings, key: workflows-url}}}
+            # kubectl keeps its discovery cache under $HOME.
+            - {name: HOME, value: /tmp}
+          securityContext: &unprivileged
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources: &small
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      # Posts /work/status.json with a token for that repository only. The key and the tokens never reach argv or the log.
+      container:
+        image: python:3.13.18-trixie
+        command: [python3, -I, -c]
+        args:
+          - |
+            import base64, json, os, signal, subprocess, sys, time, urllib.error, urllib.request
+
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+            status = json.load(open("/work/status.json"))
+            owner, name = status["repository"].split("/")
+
+            def b64(data):
+                return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+            def call(method, path, authorization, body=None):
+                request = urllib.request.Request(
+                    "https://api.github.com" + path, method=method,
+                    data=None if body is None else json.dumps(body).encode(),
+                    headers={"Authorization": authorization, "Accept": "application/vnd.github+json",
+                             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "opspresso-ci-status"})
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        return json.loads(response.read() or b"null")
+                except urllib.error.HTTPError as error:
+                    message = json.loads(error.read() or b"{}").get("message", "")
+                    sys.exit(f"{method} {path}: HTTP {error.code} {message}")
+
+            now = int(time.time())
+            unsigned = b64(b'{"alg":"RS256","typ":"JWT"}') + b"." + b64(json.dumps(
+                {"iat": now - 60, "exp": now + 300, "iss": os.environ["GITHUB_APP_ID"]}).encode())
+            signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", "/github-app/key"], input=unsigned,
+                                       capture_output=True, check=True).stdout
+            jwt = (unsigned + b"." + b64(signature)).decode()
+            token = call("POST", f"/app/installations/{os.environ['GITHUB_APP_INSTALLATION_ID']}/access_tokens",
+                         f"Bearer {jwt}", {"repositories": [name], "permissions": {"statuses": "write"}})["token"]
+            try:
+                body = {"state": status["state"], "context": "argo/verify", "description": status["description"]}
+                if status["target_url"]:
+                    body["target_url"] = status["target_url"]
+                call("POST", f"/repos/{owner}/{name}/statuses/{status['sha']}", f"Bearer {token}", body)
+                print(f"{status['repository']}@{status['sha']}: argo/verify {status['state']}")
+            finally:
+                call("DELETE", "/installation/token", f"Bearer {token}")
+        env:
+          - {name: GITHUB_APP_ID, valueFrom: {configMapKeyRef: {name: ci-status-settings, key: github-app-id}}}
+          - {name: GITHUB_APP_INSTALLATION_ID, valueFrom: {configMapKeyRef: {name: ci-status-settings, key: github-app-installation-id}}}
+        securityContext: *unprivileged
+        resources: *small
+        volumeMounts:
+          - {name: work, mountPath: /work, readOnly: true}
+          - {name: github-app, mountPath: /github-app, readOnly: true}
