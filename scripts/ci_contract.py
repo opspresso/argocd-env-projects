@@ -527,6 +527,9 @@ for (ns, name), template in templates.items():
               and [m["name"] for c in containers(propose) for m in c.get("volumeMounts", [])].count(app_volumes[0]) == 1
               and [m["name"] for m in propose["initContainers"][0].get("volumeMounts", [])].count(app_volumes[0]) == 1
               and not propose["container"].get("volumeMounts") and not any(c.get("mirrorVolumeMounts") for c in containers(propose)))
+        # podGC deletes the Pod when it ends: the last log lines of propose are the only failure message in the Workflow.
+        check(f"{name}: a failed propose leaves its last log lines as the step message",
+              [c.get("terminationMessagePolicy") for c in propose.get("initContainers", [])] == ["FallbackToLogsOnError"])
         check(f"{name}: update reads the source and writes the pins; propose only reads both",
               claim_mounts(steps_by_name.get("update", {})) == [("pins", False), ("source", True)]
               and claim_mounts(propose) == [("pins", True), ("source", True)])

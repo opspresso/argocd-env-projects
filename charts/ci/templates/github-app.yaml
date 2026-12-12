@@ -17,7 +17,7 @@ spec:
       role: {{ .Values.githubApp.secretsRoleArn | quote }}
 ---
 # The GitHub App of the release namespace: Workflow ci-status (commit status) and Workflow agent-forge-sandbox-pins
-# (the bump pull request). Their post and propose containers alone mount the key (admission policy agent-release-pods).
+# (the bump pull request). Their post and propose init containers alone mount the key (admission policy agent-release-pods).
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
@@ -47,8 +47,9 @@ data:
   github_app.py: |
     {{- .Files.Get "files/github_app.py" | nindent 4 }}
 ---
-# Workflow agent-forge-sandbox-pins: fetch reads agent-forge with the read-only deploy key, and propose holds the App
-# key. Neither has a Role, and neither runs repository code (update runs as ci-release-build).
+# Workflow agent-forge-sandbox-pins: fetch reads agent-forge with the read-only deploy key (on NodePool core-2c), and
+# propose holds the App key (on a new ci-release node of its own). Neither has a Role, and neither runs repository code
+# (update runs as ci-release-build).
 apiVersion: v1
 kind: ServiceAccount
 metadata:

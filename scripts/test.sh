@@ -759,6 +759,8 @@ contract_refuses "a pins propose that also tolerates the ci-docker taint" "on a 
   "$(pins_step propose 't["tolerations"].append({"key": "opspresso.com/ci-docker", "operator": "Exists"})')"
 contract_refuses "the pins fetch, with its deploy key, on a ci-release node" "a step on NodePool ci-release runs as ci-release-build" \
   "$(pins_step fetch 't.pop("affinity"); t["nodeSelector"] = {"karpenter.sh/nodepool": "ci-release", "node-restriction.kubernetes.io/ci-release-run": "{{pod.name}}"}; t["tolerations"] = [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]')"
+contract_refuses "a propose that leaves no failure message after podGC" "leaves its last log lines as the step message" \
+  "$(pins_step propose 't["initContainers"][0].pop("terminationMessagePolicy")')"
 contract_refuses "the App key in the pins update, which runs repository code" "with emptyDir and claim volumes only" \
   "$(pins_step update 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}}); t["container"]["volumeMounts"].append({"name": "github-app", "mountPath": "/github-app"})')"
 contract_refuses "a propose init container that mirrors the main container's mounts" "the App key reaches the propose init container only" \

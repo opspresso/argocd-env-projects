@@ -310,10 +310,10 @@ agent-forge Sandbox의 version pin을 각 계열의 최신 릴리즈로 올리�
   - 남은 위험: 조작한 image로 `propose` 노드의 kernel을 장악하면 그 노드의 App 개인 키를 얻습니다.
     App 키로는 App이 설치된 모든 저장소에 대해 App 권한(Contents·Pull requests·Commit statuses)의 token을 만들 수 있습니다. `propose`가 받는 한 저장소 token보다 넓습니다.
   - 내용: `propose`는 claim의 내용을 그대로 믿지 않습니다.
-  - base commit은 40자리 SHA이고 GitHub에서 main이거나 main의 조상이어야 합니다.
-  - 각 파일은 symlink가 아닌 일반 파일, 1 MiB 이하, UTF-8이어야 합니다. 없으면 실패합니다(PR을 닫지 않습니다).
-    FIFO와 directory도 거부합니다. 파일은 `O_NONBLOCK`으로 열므로 FIFO는 writer를 기다리지 않고 바로 거부합니다.
-  - 보고는 PR 본문의 code block에 넣고, backtick과 `@` mention을 무력화합니다.
+    - base commit은 40자리 SHA이고 GitHub에서 main이거나 main의 조상이어야 합니다.
+    - 각 파일은 symlink가 아닌 일반 파일, 1 MiB 이하, UTF-8이어야 합니다. 없으면 실패합니다(PR을 닫지 않습니다).
+      FIFO와 directory도 거부합니다. 파일은 `O_NONBLOCK`으로 열므로 FIFO는 writer를 기다리지 않고 바로 거부합니다.
+    - 보고는 PR 본문의 code block에 넣고, backtick과 `@` mention을 무력화합니다.
 - `propose`는 agent-forge 하나에 `contents: write`, `pull_requests: write`만 가진 token을 받고, 끝나면 폐기합니다.
   - pin이 main과 같으면 열린 bump PR에 댓글을 달고 닫은 뒤 branch를 지웁니다.
   - bump branch `chore/bump-sandbox-pins`에 bot이 아닌 사람의 commit이 있으면(merge commit 포함) branch와 PR을 건드리지 않고 실패합니다.
