@@ -141,11 +141,14 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   the build Pod can reach the executor token. Admission policy `agent-release-pods` enforces the placement: a Pod that may run on
   a CI node (it tolerates the taint of `ci-release`, `ci-docker` or `ci-sandboxes`, or every taint, or selects `ci-release`) is
   credential-free (`ci-release-build`, no token, no image pull Secret, only `emptyDir`, claim and image volumes and the executor
-  token) and selects `ci-release` and the node label `node-restriction.kubernetes.io/ci-release-run` equal to its own Pod name
+  token), or is the sandbox pins' `propose` (variable `proposeOnOwnNode`: ServiceAccount `ci-release-propose` with the App key,
+  selecting `ci-release` and its own run label, tolerating only the `ci-release` taint and the NoExecute defaults; the host access,
+  host path and Secret rules still apply). A credential-free Pod selects `ci-release` and the node label
+  `node-restriction.kubernetes.io/ci-release-run` equal to its own Pod name
   (`{{pod.name}}`; NodePool `ci-release` in terraform-env-opsp requires that label with `Exists`, so Karpenter starts a new
   node per Pod, and a kubelet cannot write the label: each node runs one repository code Pod in its life); only a
   credential-free Pod is privileged or uses the host network, PID or IPC; no Pod mounts a
-  host path; every other Pod has the required node affinity `karpenter.sh/nodepool In [core-2c]` (an allowlist: core-2c runs
+  host path; every other Pod but `propose` has the required node affinity `karpenter.sh/nodepool In [core-2c]` (an allowlist: core-2c runs
   platform services only, while `general` runs Runway tenant apps) and tolerates only the core taint `opspresso.com/tier=core`
   and the NoExecute defaults (a kubelet cannot change its taints, but can change its Pool label: node root on the untainted
   `general` can relabel its node into the allowlist);
@@ -183,7 +186,11 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
 - CronWorkflow `agent-forge-sandbox-pins` (with the App, daily, `concurrencyPolicy: Forbid`) runs WorkflowTemplate
   `agent-forge-sandbox-pins`: `fetch` (`ci-release-fetch`, the read-only deploy key) archives main into claim `source`; `update`
   (`ci-release-build` on `ci-release`) runs `pnpm update-sandbox` and writes the pin files and its report to claim `pins`; `propose`
-  (`ci-release-propose`, the App key, on `core-2c`) runs no repository code. Both claims were on a `ci-release` node, so
+  (`ci-release-propose`, the App key) runs no repository code, on a new `ci-release` node of its own (the run label, as `update`).
+  Both claims were attached to the `update` node, where node root can write a crafted file system that the kernel of the next node
+  to mount the claim parses; the content checks do not cover that layer, so `propose` never mounts them on `core-2c`. Kernel
+  compromise of the `propose` node gives the App key (a residual). The Pod name is the run label value, at most 63 characters:
+  `scripts/ci_contract.py` checks the longest name (a resubmitted CronWorkflow child). For the content,
   `propose` checks that the base commit is on main through the API and reads only fixed files that are regular, at most 1 MiB and
   UTF-8 (opened with `O_NONBLOCK`, so a FIFO is refused at once). It never drops a person's commit on the bump branch
   (`git push --force-with-lease`); when a commit there is not a bot's, the run changes nothing and fails, so the Workflow shows

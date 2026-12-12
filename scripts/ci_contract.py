@@ -367,6 +367,31 @@ TRUSTED_POOL = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution
 # The node label that gives each repository code Pod a new node of its own (NodePool ci-release requires it with Exists).
 RUN_LABEL = "node-restriction.kubernetes.io/ci-release-run"
 CORE_TOLERATIONS = [{"key": "opspresso.com/tier", "operator": "Equal", "value": "core", "effect": "NoSchedule"}]
+RELEASE_TOLERATIONS = [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
+OWN_RELEASE_NODE = {"karpenter.sh/nodepool": "ci-release", RUN_LABEL: "{{pod.name}}"}
+# The one step with a credential on a CI node: the sandbox pins' propose holds the GitHub App key and mounts the claims
+# that the update step wrote with repository code. Node root there can write a crafted file system, which the kernel of
+# the node that mounts the claim parses, so propose runs on a new ci-release node of its own, never on core-2c.
+PROPOSE = ("agent-forge-sandbox-pins", "propose")
+
+
+def longest_workflow_name(ns, template):
+    """The longest name of a Workflow of this template: argo submit --from and a Sensor's generateName add 5 characters; a
+    CronWorkflow names its Workflow <CronWorkflow>-<Unix time, 10 digits>, and argo resubmit names a Workflow without a
+    generateName <name>-<5 characters> (it keeps a generateName, so a second resubmit adds nothing)."""
+    lengths = [len(template) + 1 + 5]
+    for cron in objects("CronWorkflow", ns):
+        if cron["spec"]["workflowSpec"].get("workflowTemplateRef", {}).get("name") == template:
+            lengths += [len(cron["metadata"]["name"]) + 1 + 10 + 1 + 5, len(cron["metadata"]["name"]) + 1 + 5]
+    for sensor in objects("Sensor"):
+        for trigger in sensor["spec"]["triggers"]:
+            workflow = trigger["template"].get("k8s", {}).get("source", {}).get("resource", {})
+            meta = workflow.get("metadata", {})
+            if meta.get("namespace", RELEASE) == ns and workflow.get("spec", {}).get("workflowTemplateRef", {}).get("name") == template:
+                lengths.append(len(meta["generateName"]) + 5 if "generateName" in meta else len(meta.get("name", "")) + 1 + 5)
+    return max(lengths)
+
+
 for (ns, name), template in templates.items():
     spec = template["spec"]
     kind = pipeline(template)
@@ -404,12 +429,16 @@ for (ns, name), template in templates.items():
             secret_env = [e for c in containers(t) for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})] + [
                 f for c in containers(t) for f in c.get("envFrom", []) if "secretRef" in f]
             check(f"{name}/{t['name']}: no container reads a Secret through env", not secret_env)
-            if pool or any(x.get("key") != "opspresso.com/tier" for x in t.get("tolerations", [])):
+            own_node = (not t.get("affinity") and t.get("nodeSelector") == OWN_RELEASE_NODE
+                        and t.get("tolerations") == RELEASE_TOLERATIONS)
+            if (name, t["name"]) == PROPOSE:
+                check(f"{name}/{t['name']}: holds the App key as ci-release-propose on a new ci-release node of its own, tolerating its "
+                      "taint only: the kernel that parses the claims of the update node is not core-2c's",
+                      account == "ci-release-propose" and own_node)
+            elif pool or any(x.get("key") != "opspresso.com/tier" for x in t.get("tolerations", [])):
                 check(f"{name}/{t['name']}: a step on NodePool ci-release runs as ci-release-build, with emptyDir and claim volumes only, "
                       "on a node of its own",
-                      account == "ci-release-build" and not t.get("affinity")
-                      and t.get("nodeSelector") == {"karpenter.sh/nodepool": "ci-release", RUN_LABEL: "{{pod.name}}"}
-                      and t["tolerations"] == [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
+                      account == "ci-release-build" and own_node
                       and all("emptyDir" in v or "claim" in v for v in mounted + [volumes[x["name"]] for x in t.get("volumes", [])]))
             else:
                 check(f"{name}/{t['name']}: runs only on NodePool core-2c by required node affinity, tolerating its taint only",
@@ -422,10 +451,17 @@ for (ns, name), template in templates.items():
         check(f"{name}/{t['name']}: privileged only as the dind sidecar, on NodePool {DOCKER_POOL} of a Docker namespace",
               not privileged or (privileged == ["dind"] and [s["name"] for s in t.get("sidecars", [])] == ["dind"]
                                  and ns != RELEASE and pool == DOCKER_POOL and tolerated == [DOCKER_TAINT]))
-        # A release-namespace step without a credential may run on ci-release too (policy agent-release-pods).
-        check(f"{name}/{t['name']}: only a privileged step, or a credential-free step of the release namespace, runs on a Docker NodePool",
-              bool(privileged) or (ns in release_namespaces and account == "ci-release-build")
+        # A release-namespace step without a credential, and the pins' propose, may run on ci-release too (policy
+        # agent-release-pods).
+        check(f"{name}/{t['name']}: only a privileged step, a credential-free step of the release namespace or the pins' propose "
+              "runs on a Docker NodePool",
+              bool(privileged) or (ns in release_namespaces and (account == "ci-release-build" or (name, t["name"]) == PROPOSE))
               or all(pool != p and taint not in tolerated for p, taint in POOLS.values()))
+        # The run label value is the Pod name, and a label value has 63 characters at most. Argo 4.1.6 names a Pod
+        # <Workflow>-<template>-<FNV-32a of the node name, 10 digits at most> (workflow/util/pod_name.go).
+        if RUN_LABEL in t.get("nodeSelector", {}):
+            longest = longest_workflow_name(ns, name) + 1 + len(t["name"]) + 1 + 10
+            check(f"{name}/{t['name']}: the Pod name, the run label value, has 63 characters at most ({longest})", longest <= 63)
     check(f"{name}: no Workflow-level volume projects a ServiceAccount token", not projects_token(spec))
     check(f"{name}: {kind} Pods carry the label of their role", spec["podMetadata"]["labels"] == {"ci.opspresso.com/role": kind})
     if any(projects_token(t) for t in spec["templates"]):
@@ -463,7 +499,7 @@ for (ns, name), template in templates.items():
               "main container, whose mounts Argo copies into the wait container, mounts nothing",
               [c["name"] for c in containers(post)] == ["read", "post", "main"] and len(app_volumes) == 1
               and mounting(app_volumes[0]) == ["post"] and mounting(TOKEN_VOLUME["name"]) == ["read"]
-              and not post["container"].get("volumeMounts"))
+              and not post["container"].get("volumeMounts") and not any(c.get("mirrorVolumeMounts") for c in containers(post)))
     elif kind == "pins":
         steps_by_name = {t["name"]: t for t in spec["templates"] if "container" in t}
         check(f"{name}: kept 7 days after success and 14 days after failure",
@@ -490,7 +526,7 @@ for (ns, name), template in templates.items():
                    if v.get("secret", {}).get("secretName") == "release-github-app"] == ["propose"]
               and [m["name"] for c in containers(propose) for m in c.get("volumeMounts", [])].count(app_volumes[0]) == 1
               and [m["name"] for m in propose["initContainers"][0].get("volumeMounts", [])].count(app_volumes[0]) == 1
-              and not propose["container"].get("volumeMounts"))
+              and not propose["container"].get("volumeMounts") and not any(c.get("mirrorVolumeMounts") for c in containers(propose)))
         check(f"{name}: update reads the source and writes the pins; propose only reads both",
               claim_mounts(steps_by_name.get("update", {})) == [("pins", False), ("source", True)]
               and claim_mounts(propose) == [("pins", True), ("source", True)])
@@ -598,6 +634,16 @@ if pods_policy:
           variables.get("ownNode") == flat(f"""
             has(object.spec.nodeSelector) && '{RUN_LABEL}' in object.spec.nodeSelector
             && object.spec.nodeSelector['{RUN_LABEL}'] == object.metadata.name"""))
+    check(f"{POLICY}: the one credential Pod on a CI node is ci-release-propose, on a new ci-release node of its own, tolerating only "
+          "the ci-release taint and the NoExecute defaults",
+          variables.get("proposeOnOwnNode") == flat("""
+            has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-propose'
+            && variables.onRelease && variables.ownNode
+            && (!has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
+            && ((t.key == 'opspresso.com/ci-release' && has(t.value) && t.value == 'true' && (!has(t.operator) || t.operator == 'Equal'))
+            || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute'))))""")
+          and [v["name"] for v in policy["spec"]["variables"]].index("proposeOnOwnNode")
+          > max([v["name"] for v in policy["spec"]["variables"]].index(x) for x in ("onRelease", "ownNode")))
     check(f"{POLICY}: a Pod on ci-release selects it, and host access is privileged containers or the host network, PID or IPC",
           variables.get("onRelease") == flat("""
             has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
@@ -622,11 +668,14 @@ if pods_policy:
     check(f"{POLICY}: only Workflows ci-status and agent-forge-sandbox-pins mount the App key",
           mounted_by <= {(ns, n) for ns in release_namespaces for n in (STATUS, "agent-forge-sandbox-pins")})
     validations = [flat(v["expression"]) for v in policy["spec"]["validations"]]
-    check(f"{POLICY}: refuses a credential on ci-release, a credential Pod without the affinity or with another toleration, "
-          "repository code on a used node, a Secret for another account, Secrets in projected volumes and env, placement by name and ephemeral containers",
+    check(f"{POLICY}: refuses a credential on ci-release but propose's on its own node, any other credential Pod without the affinity "
+          "or with another toleration, repository code on a used node, host access for every credential Pod, a Secret for another "
+          "account, Secrets in projected volumes and env, placement by name and ephemeral containers",
           len(validations) == 12
-          and validations[:7] == ["!variables.mayRunOnCiNodes || variables.credentialFree", "variables.credentialFree || variables.onTrustedPool",
-                                  "variables.credentialFree || variables.coreTolerationsOnly", "!variables.credentialFree || variables.onRelease",
+          and validations[:7] == ["!variables.mayRunOnCiNodes || variables.credentialFree || variables.proposeOnOwnNode",
+                                  "variables.credentialFree || variables.onTrustedPool || variables.proposeOnOwnNode",
+                                  "variables.credentialFree || variables.coreTolerationsOnly || variables.proposeOnOwnNode",
+                                  "!variables.credentialFree || variables.onRelease",
                                   "!variables.credentialFree || variables.ownNode", "!variables.hostAccess || variables.credentialFree",
                                   "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"]
           and validations[10:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",

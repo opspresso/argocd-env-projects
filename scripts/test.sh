@@ -750,7 +750,24 @@ contract_refuses "the deploy key in the pins update" "with emptyDir and claim vo
   "$(pins_step update 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
 contract_refuses "the App key in the pins fetch" "the App key reaches the propose init container only" \
   "$(pins_step fetch 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}})')"
-contract_refuses "a pins propose that may run on a CI node" "runs only on NodePool core-2c" "$(pins_step propose 't.pop("affinity")')"
+# propose mounts the claims of the update node: the kernel that parses them is that of a new ci-release node of its own.
+contract_refuses "a pins propose on core-2c, whose kernel would parse the update node's claims" "on a new ci-release node of its own" \
+  "$(pins_step propose 't["nodeSelector"] = {"kubernetes.io/arch": "arm64"}; t["tolerations"] = [{"key": "opspresso.com/tier", "operator": "Equal", "value": "core", "effect": "NoSchedule"}]; t["affinity"] = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "karpenter.sh/nodepool", "operator": "In", "values": ["core-2c"]}]}]}}}')"
+contract_refuses "a pins propose on a node that other runs share" "on a new ci-release node of its own" \
+  "$(pins_step propose 't["nodeSelector"]["node-restriction.kubernetes.io/ci-release-run"] = "shared"')"
+contract_refuses "a pins propose that also tolerates the ci-docker taint" "on a new ci-release node of its own" \
+  "$(pins_step propose 't["tolerations"].append({"key": "opspresso.com/ci-docker", "operator": "Exists"})')"
+contract_refuses "the pins fetch, with its deploy key, on a ci-release node" "a step on NodePool ci-release runs as ci-release-build" \
+  "$(pins_step fetch 't.pop("affinity"); t["nodeSelector"] = {"karpenter.sh/nodepool": "ci-release", "node-restriction.kubernetes.io/ci-release-run": "{{pod.name}}"}; t["tolerations"] = [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]')"
+contract_refuses "the App key in the pins update, which runs repository code" "with emptyDir and claim volumes only" \
+  "$(pins_step update 't["volumes"].append({"name": "github-app", "secret": {"secretName": "release-github-app"}}); t["container"]["volumeMounts"].append({"name": "github-app", "mountPath": "/github-app"})')"
+contract_refuses "a propose init container that mirrors the main container's mounts" "the App key reaches the propose init container only" \
+  "$(pins_step propose 't["initContainers"][0]["mirrorVolumeMounts"] = True')"
+contract_refuses "a post init container that mirrors the main container's mounts" "the App key reaches the post init container only" \
+  "$(change_steps 'd["metadata"]["name"] == "ci-status"' 't["initContainers"][1]["mirrorVolumeMounts"] = True')"
+# The run label value is the Pod name: a longer CronWorkflow name makes the propose Pod name longer than a label value.
+contract_refuses "a CronWorkflow name that makes a Pod name longer than 63 characters" "the Pod name, the run label value, has 63 characters at most" \
+  "$(sed '/^kind: CronWorkflow$/,/^spec:/s/^  name: agent-forge-sandbox-pins$/  name: agent-forge-sandbox-pins-every-day/' <<<"$ci")"
 contract_refuses "the App key in the pins main container, which the wait container copies" "the App key reaches the propose init container only" \
   "$(pins_step propose 't["container"]["volumeMounts"] = [t["initContainers"][0]["volumeMounts"].pop(3)]')"
 contract_refuses "a pins main container with a volume, which the wait container copies" "and the main container, whose mounts Argo copies" \
@@ -844,6 +861,16 @@ contract_refuses "a release Pod policy without the node of its own" "repository 
   "$(sed '/variables.credentialFree || variables.ownNode/d' <<<"$ci")"
 contract_refuses "a release Pod policy that accepts any run value" "the run label equal to its Pod name" \
   "$(sed "s/\['node-restriction.kubernetes.io\/ci-release-run'\] == object.metadata.name/['node-restriction.kubernetes.io\/ci-release-run'] != ''/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits any account's credential on its own ci-release node" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed "s/object.spec.serviceAccountName == 'ci-release-propose'/object.spec.serviceAccountName != ''/" <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose share a node" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed 's/&& variables.onRelease && variables.ownNode$/\&\& variables.onRelease/' <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose off NodePool ci-release" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed 's/&& variables.onRelease && variables.ownNode$/\&\& variables.ownNode/' <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose tolerate any taint" "the one credential Pod on a CI node is ci-release-propose" \
+  "$(sed "s/((t.key == 'opspresso.com\/ci-release' \&\& /((t.key != '' \&\& /" <<<"$ci")"
+contract_refuses "a release Pod policy that lets propose use the host" "host access for every credential Pod" \
+  "$(sed 's/- expression: "!variables.hostAccess || variables.credentialFree"/- expression: "!variables.hostAccess || variables.credentialFree || variables.proposeOnOwnNode"/' <<<"$ci")"
 contract_refuses "a release Pod policy that admits a credential Pod tolerating any tier" "tolerates only the core-2c taint" \
   "$(sed "s/t.key == 'opspresso.com\/tier' \&\& has(t.value) \&\& t.value == 'core' \&\& //" <<<"$ci")"
 contract_refuses "a release Pod policy without the toleration rule" "or with another toleration" \

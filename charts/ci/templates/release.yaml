@@ -9,8 +9,9 @@
 {{- if not (regexMatch "^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-secrets$" .Values.release.secretsRoleArn) }}{{ fail "release.secretsRoleArn must name role agent-release-secrets: policy agent-release-secret-stores pins that name" }}{{ end }}
 # The agent-forge release: Workflows of tagged main commits only (Sensor agent-forge-release), and the release
 # credentials. No pull request code runs here. The build step runs the tagged commit's Dockerfiles with a privileged
-# dind sidecar on NodePool ci-release and holds no credential; every other Pod keeps off the CI NodePools. Admission
-# policy agent-release-pods below enforces the placement of both. Argo CD keeps the namespace when the chart drops it.
+# dind sidecar on NodePool ci-release and holds no credential. The sandbox pins' propose holds the GitHub App key on a
+# new ci-release node of its own; every other Pod keeps off the CI NodePools. Admission policy agent-release-pods below
+# enforces the placement. Argo CD keeps the namespace when the chart drops it.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -274,6 +275,13 @@ their node-scoped credentials. So:
   excludes the CI Pools and NodePool general (Runway tenant apps), and tolerates only the core-2c taint. A kubelet can
   change its own Pool label but not its taints, so the toleration rule keeps these Pods off every tainted Pool. NodePool
   general has no taint: node root there can relabel its node into the allowlist (a residual).
+- One exception (proposeOnOwnNode): the sandbox pins' propose, ServiceAccount ci-release-propose with the GitHub App key,
+  selects NodePool ci-release and the run label equal to its own name, and tolerates only the ci-release taint and the
+  NoExecute defaults. It mounts the claims that the update step wrote with repository code on a ci-release node. Node
+  root there can write a crafted file system, which the kernel and the EBS CSI driver of the node that mounts the claim
+  parse, so that node must not be core-2c, which runs shared platform services. Its node runs nothing else; kernel
+  compromise of that node gives the App key (a residual). The host access, host path, Secret and placement rules below
+  hold for propose too.
 - A Secret volume other than the executor token goes only to the ServiceAccount that needs it. No container reads a
   Secret through env. A Pod is never placed on a node by name, and gets no ephemeral container.
 The executor token's only grant is Role ci-executor: create and patch WorkflowTaskResults in this namespace, which
@@ -343,6 +351,15 @@ spec:
       expression: >-
         has(object.spec.nodeSelector) && 'node-restriction.kubernetes.io/ci-release-run' in object.spec.nodeSelector
         && object.spec.nodeSelector['node-restriction.kubernetes.io/ci-release-run'] == object.metadata.name
+    # The one Pod with a credential on a CI node: the sandbox pins' propose (the GitHub App key), on a new ci-release node
+    # of its own, tolerating only the ci-release taint and the NoExecute defaults.
+    - name: proposeOnOwnNode
+      expression: >-
+        has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-propose'
+        && variables.onRelease && variables.ownNode
+        && (!has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key)
+        && ((t.key == 'opspresso.com/ci-release' && has(t.value) && t.value == 'true' && (!has(t.operator) || t.operator == 'Equal'))
+        || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute'))))
     - name: hostAccess
       expression: >-
         (has(object.spec.hostNetwork) && object.spec.hostNetwork) || (has(object.spec.hostPID) && object.spec.hostPID)
@@ -351,16 +368,19 @@ spec:
         || (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext)
         && has(c.securityContext.privileged) && c.securityContext.privileged))
   validations:
-    - expression: "!variables.mayRunOnCiNodes || variables.credentialFree"
+    - expression: "!variables.mayRunOnCiNodes || variables.credentialFree || variables.proposeOnOwnNode"
       message: >-
         A Pod that may run on a CI node runs as ci-release-build, without a ServiceAccount token or an image pull Secret,
-        with emptyDir, claim and image volumes and the executor token only.
-    - expression: "variables.credentialFree || variables.onTrustedPool"
-      message: Every other Pod here runs only on NodePool core-2c by required node affinity (karpenter.sh/nodepool In).
-    - expression: "variables.credentialFree || variables.coreTolerationsOnly"
+        with emptyDir, claim and image volumes and the executor token only. The one exception is the sandbox pins'
+        propose (ci-release-propose) on a new ci-release node of its own, tolerating only the ci-release taint.
+    - expression: "variables.credentialFree || variables.onTrustedPool || variables.proposeOnOwnNode"
+      message: >-
+        Every other Pod here runs only on NodePool core-2c by required node affinity (karpenter.sh/nodepool In), or is
+        the sandbox pins' propose on a new ci-release node of its own.
+    - expression: "variables.credentialFree || variables.coreTolerationsOnly || variables.proposeOnOwnNode"
       message: >-
         Every other Pod here tolerates only the core-2c taint (opspresso.com/tier=core) and the NoExecute defaults
-        node.kubernetes.io/not-ready and unreachable.
+        node.kubernetes.io/not-ready and unreachable, or is the sandbox pins' propose on a new ci-release node of its own.
     - expression: "!variables.credentialFree || variables.onRelease"
       message: A credential-free Pod here selects NodePool ci-release.
     - expression: "!variables.credentialFree || variables.ownNode"

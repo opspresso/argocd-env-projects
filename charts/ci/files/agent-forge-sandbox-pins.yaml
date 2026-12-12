@@ -2,11 +2,21 @@
 # development tools and coding CLIs), as one bump pull request from main. A new major version, language line or 0.x
 # minor version is reported as held and never applied. The webhook starts verify on each push to the bump branch.
 #
-# fetch (ci-release-fetch, the read-only deploy key, off the CI NodePools) archives main into claim source. update
+# fetch (ci-release-fetch, the read-only deploy key, NodePool core-2c) archives main into claim source. update
 # (ci-release-build, NodePool ci-release, no credential) runs `pnpm update-sandbox` of that commit and writes the pin
-# files and its report to claim pins. propose (ci-release-propose, the GitHub App key, off the CI NodePools) runs no
-# repository code. Both claims were attached to a ci-release node, so propose takes nothing from them on trust: the base
-# commit must be on main (GitHub), and each file is a regular file of bounded size and UTF-8 text.
+# files and its report to claim pins. propose (ci-release-propose, the GitHub App key) runs no repository code, on a new
+# ci-release node of its own. Both claims were attached to the update node, where repository code can gain node root:
+# - The content: propose takes nothing on trust. The base commit must be on main (GitHub), and each file is a regular
+#   file of bounded size and UTF-8 text.
+# - The file system: node root can write a crafted ext4 image, which the kernel and the EBS CSI driver of the node that
+#   mounts the claim parse. The content checks do not cover that layer, so propose does not mount the claims on core-2c,
+#   which runs shared platform services. Kernel compromise of the propose node gives the App key.
+#
+# The run label value is the Pod name, and a label value has 63 characters at most. The CronWorkflow names a Workflow
+# agent-forge-sandbox-pins-<Unix time> (35 characters), and argo resubmit adds '-' and 5 characters (41). Argo 4.1.6
+# names a Pod <Workflow>-<template>-<FNV-32a hash, 10 digits at most>, so update has 59 and propose 60 characters at most
+# (scripts/ci_contract.py). Only when two node names of one Workflow have the same 32-bit hash does Argo use a 64-bit hash
+# (20 digits); the API server then refuses the Pod, and the run fails.
 apiVersion: argoproj.io/v1alpha1
 kind: WorkflowTemplate
 metadata:
@@ -145,10 +155,10 @@ spec:
       # Pod on NodePool ci-release only as ci-release-build with emptyDir and claim volumes, on a new node of its own
       # (the run label, as in the release build).
       serviceAccountName: ci-release-build
-      nodeSelector:
+      nodeSelector: &own-release-node
         karpenter.sh/nodepool: ci-release
         node-restriction.kubernetes.io/ci-release-run: "{{pod.name}}"
-      tolerations:
+      tolerations: &release-tolerations
         - {key: opspresso.com/ci-release, operator: Equal, value: "true", effect: NoSchedule}
       volumes:
         - name: work
@@ -185,11 +195,12 @@ spec:
           - {name: pins, mountPath: /pins}
     - name: propose
       activeDeadlineSeconds: 600
+      # The App key on a new ci-release node of its own (the run label, as in update): the kernel that parses the
+      # claims of the update node runs nothing else. Policy agent-release-pods admits a credential on NodePool ci-release
+      # for this account only.
       serviceAccountName: ci-release-propose
-      nodeSelector:
-        kubernetes.io/arch: arm64
-      tolerations: *core-tolerations
-      affinity: *trusted-pool
+      nodeSelector: *own-release-node
+      tolerations: *release-tolerations
       volumes:
         - name: work
           emptyDir: {}
