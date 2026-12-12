@@ -174,8 +174,11 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   label-filtered ADD sources per verify namespace (`<namespace>-started` on `ci.opspresso.com/pipeline=verify`, `<namespace>-completed`
   also on `workflows.argoproj.io/completed=true`), so each verify Workflow sends one event when it starts and one
   when it completes, and no UPDATE. Only the started sources use `afterStart: true`: when the EventSource starts, the completed sources
-  send one event per kept completed verify Workflow, so a result is posted across a restart (posting again is safe). The EventSource
-  runs on NodePool `core-2c` with its taint, so restarts are rare. The Sensor accepts only the `repo` argument and template of a repository configured for that
+  send one event per kept completed verify Workflow, so a result is posted across a restart. Workflow `ci-status` posts only for a
+  verify Workflow that finished in the last 6 hours and does nothing for an older one (kept 7 days after success, 14 after failure,
+  so an old commit's kept set can differ). The EventSource stays off the CI NodePools and prefers `core-2c` (it tolerates the core
+  taint), so restarts are rare. The EventBus puts one JetStream replica per node (required anti-affinity), so losing a node keeps
+  the quorum. The Sensor accepts only the `repo` argument and template of a repository configured for that
   namespace, starts Workflow `ci-status`, and passes only the namespace, name and `sha`, each through an anchored filter. Workflow
   `ci-status` (account `ci-status`) holds mutex `ci-status-<sha>` and stays 10 minutes after success, 3 days after failure. Its `read`
   container (token from `kube-api`) checks the repository, the namespace, the name, `workflowTemplateRef`, the `sha` argument and the

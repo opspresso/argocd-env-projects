@@ -713,13 +713,22 @@ contract_refuses "a status EventSource that replays started Workflows" "sends on
   "$(sed 's/afterStart: true/afterStart: false/' <<<"$ci")"
 contract_refuses "a status EventSource that drops a result across its restart" "sends one ADD when a verify Workflow starts" \
   "$(sed 's/afterStart: false/afterStart: true/' <<<"$ci")"
-contract_refuses "a status EventSource on a Spot node" "sends one ADD when a verify Workflow starts" \
+contract_refuses "a status EventSource that prefers a Spot node" "sends one ADD when a verify Workflow starts" \
   "$(python3 -c '
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
 for d in docs:
     if d["kind"] == "EventSource" and d["metadata"]["name"] == "ci-workflows":
-        d["spec"]["template"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"][0]["values"] = ["core-2c", "general"]
+        d["spec"]["template"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["preference"]["matchExpressions"][0]["values"] = ["general"]
+print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
+contract_refuses "an EventBus that may put two replicas on one node" "one JetStream replica per node" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "EventBus":
+        term = d["spec"]["jetstream"]["affinity"]["podAntiAffinity"].pop("requiredDuringSchedulingIgnoredDuringExecution")[0]
+        d["spec"]["jetstream"]["affinity"]["podAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"] = [{"weight": 100, "podAffinityTerm": term}]
 print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
 contract_refuses "a status EventSource that sends every update" "sends one ADD when a verify Workflow starts" \
   "$(sed 's/eventTypes: \[ADD\]/eventTypes: [ADD, UPDATE]/' <<<"$ci")"
@@ -1101,6 +1110,16 @@ status_refuses "a Workflow of another commit" agent-forge-verify-a \
 status_refuses "a Workflow of a repository that runs in another namespace" agent-forge-verify-a \
   "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded '.spec.arguments.parameters[0].value = "opspresso/agent-plugins"
     | .metadata.labels["ci.opspresso.com/repo"] = "agent-plugins" | .spec.workflowTemplateRef.name = "agent-plugins-verify"')"
+# At its start the EventSource sends every kept completed verify Workflow again: one that finished over 6 hours ago is
+# not posted, one that finished in that time is.
+status_read agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed '.status.finishedAt = "2026-01-01T00:10:00Z"')" > /dev/null || true
+if [ -e "$status_dir/read/work/skip" ] && [ ! -e "$status_dir/read/work/status.json" ] && grep -q 'its status stays as posted' "$status_dir/read/log"; then
+  pass "ci-status posts nothing for a verify Workflow that finished over 6 hours ago"
+else fail "ci-status posts nothing for a verify Workflow that finished over 6 hours ago ($(cat "$status_dir/read/log"))"; fi
+recent=$(date -u -v-5H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '-5 hours' +%Y-%m-%dT%H:%M:%SZ)
+status_expect "ci-status posts a verify Workflow that finished in the last 6 hours" \
+  '["failure","Verify failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed ".status.finishedAt = \"$recent\"")"
 # The GitHub stub: it records each request and returns a token, then the status code in $STATUS_CODE for the status.
 cat > "$status_dir/github.py" <<'STUB'
 import http.server, json, os, sys
@@ -1151,7 +1170,7 @@ status_post() {
     "$SHA_A" > "$status_dir/status.json"
   mkdir -p "$status_dir/lib"
   sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|" charts/ci/files/github_app.py > "$status_dir/lib/github_app.py"
-  sed -e "s|/opt/ci|$status_dir/lib|; s|/work/status.json|$status_dir/status.json|" <<<"$status_post" > "$status_dir/post.py"
+  sed -e "s|/opt/ci|$status_dir/lib|; s|/work/status.json|$status_dir/status.json|; s|/work/skip|$status_dir/skip|" <<<"$status_post" > "$status_dir/post.py"
   GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I -B "$status_dir/post.py" > "$status_dir/out" 2>&1; code=$?
   kill "$pid"; wait "$pid" 2>/dev/null || true
   return $code
@@ -1176,6 +1195,10 @@ if status_post 201; then
 else
   fail "ci-status posts a status ($(cat "$status_dir/out"))"
 fi
+touch "$status_dir/skip"
+if status_post 201 && [ ! -s "$status_dir/requests" ]; then pass "ci-status calls GitHub not at all for an old verify Workflow"
+else fail "ci-status calls GitHub not at all for an old verify Workflow ($(cat "$status_dir/out"))"; fi
+rm -f "$status_dir/skip"
 if status_post 422; then fail "ci-status fails when GitHub refuses the status"; else
   expect "ci-status revokes the token when GitHub refuses the status" '^\["POST","POST","DELETE"\]$' \
     "$(jq -cs 'map(.method)' "$status_dir/requests")"
