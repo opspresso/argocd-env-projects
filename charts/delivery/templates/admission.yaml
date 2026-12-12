@@ -8,10 +8,11 @@
 # A Workflow: it names a WorkflowTemplate of app-delivery and gives literal parameter values, the shape that Agent
 # Runway and the env-cleanup CronWorkflow create. No other spec field can replace a template's steps, no reference
 # reaches a ClusterWorkflowTemplate (clusterScope), and no parameter reads its value from elsewhere (valueFrom) or
-# passes an artifact. No parameter holds an opening double brace. The plain JSON
-# parameters of the Agent Runway releases before the encoded form can end in a closing double brace, and no template
-# puts a parameter right after another one, so the closing braces alone are allowed. Only creation counts: Agent Runway
-# cannot update a Workflow, and the controller's updates keep the arguments.
+# passes an artifact. No parameter holds an opening double brace: closing braces alone start no substitution, and no
+# template puts a parameter right after another one. The JSON parameters come only base64-encoded (<name>-b64): a
+# Workflow that passes runtime, application, artifact or target, the plain form of the Agent Runway releases before
+# 0.107.0, is refused. Only creation counts: Agent Runway cannot update a Workflow, and the controller's updates keep
+# the arguments.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -46,6 +47,12 @@ spec:
     - expression: >-
         !has(object.spec.arguments) || !has(object.spec.arguments.artifacts) || size(object.spec.arguments.artifacts) == 0
       message: Workflows in app-delivery pass no artifacts.
+    - expression: >-
+        !has(object.spec.arguments) || !has(object.spec.arguments.parameters) ||
+        object.spec.arguments.parameters.all(p, !(p.name in ['runtime', 'application', 'artifact', 'target']))
+      message: >-
+        Workflows in app-delivery pass runtime, application, artifact and target base64-encoded as <name>-b64. Agent
+        Runway 0.107.0 and later send that form.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

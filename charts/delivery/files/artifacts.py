@@ -135,11 +135,12 @@ def download(artifact, base_url, project, username, password, destination):
 
 
 def parameter(name):
-    """The Workflow parameter in the environment variable `name`. Agent Runway sends a parameter that carries user text
-    base64-encoded in `<name>_B64`, because the Argo controller evaluates double-brace text in the parameter values it
-    substitutes; `name` holds the plain value of the releases before the encoded form."""
-    encoded = os.environ.get(f"{name}_B64", "")
-    return base64.b64decode(encoded, validate=True).decode() if encoded else os.environ[name]
+    """The Workflow parameter `name`, which Agent Runway sends base64-encoded in the environment variable `<name>_B64`:
+    it carries user text, and the Argo controller evaluates double-brace text in the parameter values it substitutes."""
+    value = base64.b64decode(os.environ[f"{name}_B64"], validate=True).decode()
+    if not value:
+        raise ValueError(f"the Workflow has an empty {name.lower()}-b64")
+    return value
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["download"]:

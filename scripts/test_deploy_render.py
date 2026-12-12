@@ -4,6 +4,7 @@ An app.yaml without the workload values makes charts/app render only the tenant 
 Deployment. A render.jq error must fail the render init container, and commit.sh must refuse a file that declares
 nothing.
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ FILES = ROOT / "charts/delivery/files"
 DIGEST = "a" * 64
 ENV = {"PROJECT": "todo", "ENVIRONMENT": "dev", "DEPLOYMENT": "11111111-1111-4111-8111-111111111111",
        "REGISTRY": "nexus.example/runway-images", "IMAGE": f"nexus.example/runway-images/todo@sha256:{DIGEST}",
-       "HOST": "todo-dev.apps.example", "HOME": "/tmp", "APPLICATION_B64": ""}
+       "HOST": "todo-dev.apps.example", "HOME": "/tmp"}
 
 
 def declaration(**environment):
@@ -40,7 +41,8 @@ class Render(unittest.TestCase):
                 Path(scripts, "render.jq").write_text(render_jq)
             # /work/ first: the checkout path can hold /work/ (GitHub Actions: /home/runner/work/...).
             script = script.replace("/work/", f"{work}/").replace("/etc/delivery-scripts/", f"{scripts}/")
-            result = subprocess.run(["sh", "-euc", script], env={"PATH": os.environ["PATH"], **ENV, "APPLICATION": application},
+            encoded = base64.b64encode(application.encode()).decode()
+            result = subprocess.run(["sh", "-euc", script], env={"PATH": os.environ["PATH"], **ENV, "APPLICATION_B64": encoded},
                                     capture_output=True, text=True, timeout=30)
             path = Path(work, "app.yaml")
             return result, path.read_text() if path.exists() else None

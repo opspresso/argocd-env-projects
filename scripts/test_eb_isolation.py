@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import io
 import json
@@ -161,7 +162,8 @@ else:
             actions = Path(directory) / "actions"
             environment = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"], "PROJECT": "fixture", "ENVIRONMENT": "dev",
                            "DEPLOYMENT": "fixture", "TARGET_KIND": "aws-eb", "FAKE_ACTIONS": str(actions),
-                           "TARGET": json.dumps({"kind": "aws-eb", "region": "ap-northeast-2", "deployRole": "arn:aws:iam::123456789012:role/agent-runway-target-deploy"})}
+                           "TARGET_B64": base64.b64encode(json.dumps({"kind": "aws-eb", "region": "ap-northeast-2",
+                                                                      "deployRole": "arn:aws:iam::123456789012:role/agent-runway-target-deploy"}).encode()).decode()}
             for step in ("remove", "verify"):
                 script = scripts[step].replace("/etc/delivery-scripts/", shlex.quote(str(ROOT / "charts/delivery/files")) + "/")
                 for mode in ("denied", "network", "empty", "missing", "deleted", "present", "deleting"):
