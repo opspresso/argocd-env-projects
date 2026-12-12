@@ -475,10 +475,13 @@ spec:
         && (!has(p.value) || (!p.value.contains('{{ "{{" }}') && !p.value.contains('{{ "}}" }}')))
         && (!has(p.default) || (!p.default.contains('{{ "{{" }}') && !p.default.contains('{{ "}}" }}'))))
       message: An argument here has a name, a value and a default only, and no double brace.
+    # No arguments and empty arguments are the same: the controller writes `arguments: {}` into a Workflow that was
+    # created without them (kubectl), and a refused status update leaves the Workflow without progress, which fails the
+    # controller's health check.
     - expression: >-
         request.operation == 'CREATE' || (variables.spec.workflowTemplateRef == oldObject.spec.workflowTemplateRef
-        && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
-        : !has(oldObject.spec.arguments)))
+        && (has(variables.spec.arguments) ? variables.spec.arguments : {})
+        == (has(oldObject.spec.arguments) ? oldObject.spec.arguments : {}))
       message: A Workflow here keeps its template and arguments.
     # A finished Workflow stays finished. argo retry resets the failed nodes and creates their Pods again under the same
     # names, so a repository code Pod would select the node of its failed attempt (policy agent-release-pods, ownNode).
