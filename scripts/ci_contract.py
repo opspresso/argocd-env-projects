@@ -357,7 +357,7 @@ POOLS["status"] = POOLS["pins"] = POOLS["release"]
 # agent-release-pods admits a Pod that may run on NodePool ci-release only as ci-release-build).
 NO_ROLE = {"verify": {"ci-verify"}, "release": {"ci-release", "ci-release-build"}, "status": set(),
            "pins": {"ci-release-fetch", "ci-release-build", "ci-release-propose"}}
-# The EventSource and Sensors of agent-ci keep off the CI NodePools.
+# The EventSources and Sensors of agent-ci keep off the CI NodePools.
 OFF_CI_NODES = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [
     {"key": "karpenter.sh/nodepool", "operator": "NotIn", "values": ["ci-release", "ci-docker", "ci-sandboxes"]}]}]}}}
 # Every release step but the repository code runs only on NodePool core-2c (platform services only: no repository code,
@@ -846,15 +846,24 @@ if status_sensors:
     source = one("EventSource", "ci-workflows")
     VERIFY_LABEL = {"key": "ci.opspresso.com/pipeline", "operation": "==", "value": "verify"}
     COMPLETED_LABEL = {"key": "workflows.argoproj.io/completed", "operation": "==", "value": "true"}
-    check("ci-workflows: as ci-watch, off the CI NodePools, sends one ADD when a verify Workflow starts and one when it "
-          "completes, and nothing for a Workflow created before it started",
+    check("ci-workflows: as ci-watch, off the CI NodePools and on core-2c when it has room, sends one ADD when a verify "
+          "Workflow starts and one when it completes, and at its start one for each kept completed Workflow, none for a "
+          "started one",
           sorted(source["spec"]) == ["eventBusName", "resource", "template"]
           and source["spec"]["template"]["serviceAccountName"] == "ci-watch"
-          and source["spec"]["template"].get("affinity") == OFF_CI_NODES
+          and source["spec"]["template"].get("affinity") == {"nodeAffinity": {
+              **OFF_CI_NODES["nodeAffinity"], "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference":
+                  TRUSTED_POOL["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]}]}}
+          and source["spec"]["template"].get("tolerations") == CORE_TOLERATIONS
           and source["spec"]["resource"] == {f"{ns}-{event}": {
               "namespace": ns, "group": "argoproj.io", "version": "v1alpha1", "resource": "workflows", "eventTypes": ["ADD"],
-              "filter": {"afterStart": True, "labels": [VERIFY_LABEL] + ([COMPLETED_LABEL] if event == "completed" else [])}}
+              "filter": {"afterStart": event == "started", "labels": [VERIFY_LABEL] + ([COMPLETED_LABEL] if event == "completed" else [])}}
               for ns in watched for event in ("started", "completed")})
+    bus = one("EventBus", "default")
+    check("EventBus default: one JetStream replica per node, so losing a node keeps the quorum",
+          bus["spec"]["jetstream"]["replicas"] == 3
+          and bus["spec"]["jetstream"].get("affinity") == {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+              {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {"ci.opspresso.com/role": "eventbus"}}}]}})
     check(f"{STATUS}: the Sensor runs as ci-status-sensor, off the CI NodePools",
           sensor["spec"]["template"]["serviceAccountName"] == "ci-status-sensor"
           and sensor["spec"]["template"].get("affinity") == OFF_CI_NODES)

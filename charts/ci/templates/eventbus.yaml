@@ -37,12 +37,11 @@ spec:
         requests: {cpu: 5m, memory: 16Mi}
         limits: {memory: 64Mi}
       securityContext: *container
+    # One replica per node, so losing one node (a Spot reclaim, a consolidation) keeps two of three, the JetStream quorum.
     affinity:
       podAntiAffinity:
-        preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            podAffinityTerm:
-              topologyKey: kubernetes.io/hostname
-              labelSelector:
-                matchLabels:
-                  ci.opspresso.com/role: eventbus
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                ci.opspresso.com/role: eventbus

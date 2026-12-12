@@ -126,9 +126,14 @@ Two events for each verify Workflow, and no other. The controller labels a verif
 Events 1.9 makes filter.labels the label selector of the informer's list and watch, so the API server sends an ADD when
 a Workflow starts to match: source <namespace>-started once at the first reconcile, <namespace>-completed once at the
 end (again after a retry ends). An ADD carries the object only, with no oldBody, and no UPDATE goes through the bus.
-afterStart drops an ADD whose Workflow was created before the EventSource started: a restart reposts nothing, and a
-Workflow that runs across a restart gets no new status. Its status stays as it was (pending, or none), so the
-required check stays unmet until someone posts it (charts/ci README, "커밋 상태").
+afterStart drops an ADD whose Workflow was created before the EventSource started. The started sources use it, so a
+restart posts no pending again. The completed sources do not: when the EventSource starts, the informer's list sends an
+ADD for every completed verify Workflow that is still kept, so a Workflow that finished or ran across a restart gets its
+result. For a verify Workflow that finished over 6 hours ago, Workflow ci-status posts only when the commit has no final
+argo/verify status (none, or pending): verify Workflows are kept 7 days after success and 14 after failure, so for an
+old commit the kept set can differ from the one at its last post, and a final status stays. The EventSource prefers
+NodePool core-2c (on-demand, no consolidation) to keep restarts rare, and may run on any node off the CI NodePools
+when core-2c has no room.
 */}}
 apiVersion: argoproj.io/v1alpha1
 kind: EventSource
@@ -141,7 +146,19 @@ spec:
     metadata:
       labels:
         ci.opspresso.com/role: eventsource
-    {{- include "ci.offCiNodes" . | nindent 4 }}
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - {key: karpenter.sh/nodepool, operator: NotIn, values: [ci-release, ci-docker, ci-sandboxes]}
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+                - {key: karpenter.sh/nodepool, operator: In, values: [core-2c]}
+    tolerations:
+      - {key: opspresso.com/tier, operator: Equal, value: core, effect: NoSchedule}
     securityContext:
       runAsUser: 9731
       runAsGroup: 9731
@@ -167,7 +184,7 @@ spec:
       resource: workflows
       eventTypes: [ADD]
       filter:
-        afterStart: true
+        afterStart: {{ eq . "started" }}
         labels:
           - {key: ci.opspresso.com/pipeline, operation: "==", value: verify}
           {{- if eq . "completed" }}

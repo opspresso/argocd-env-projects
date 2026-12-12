@@ -709,8 +709,27 @@ for d in docs:
         data = d["spec"]["dependencies"][0]["filters"]["data"]
         data[:] = [f for f in data if "sha" not in f["path"]]
 print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
-contract_refuses "a status EventSource that replays old Workflows" "sends one ADD when a verify Workflow starts" \
+contract_refuses "a status EventSource that replays started Workflows" "sends one ADD when a verify Workflow starts" \
   "$(sed 's/afterStart: true/afterStart: false/' <<<"$ci")"
+contract_refuses "a status EventSource that drops a result across its restart" "sends one ADD when a verify Workflow starts" \
+  "$(sed 's/afterStart: false/afterStart: true/' <<<"$ci")"
+contract_refuses "a status EventSource that prefers a Spot node" "sends one ADD when a verify Workflow starts" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "EventSource" and d["metadata"]["name"] == "ci-workflows":
+        d["spec"]["template"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["preference"]["matchExpressions"][0]["values"] = ["general"]
+print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
+contract_refuses "an EventBus that may put two replicas on one node" "one JetStream replica per node" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "EventBus":
+        term = d["spec"]["jetstream"]["affinity"]["podAntiAffinity"].pop("requiredDuringSchedulingIgnoredDuringExecution")[0]
+        d["spec"]["jetstream"]["affinity"]["podAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"] = [{"weight": 100, "podAffinityTerm": term}]
+print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
 contract_refuses "a status EventSource that sends every update" "sends one ADD when a verify Workflow starts" \
   "$(sed 's/eventTypes: \[ADD\]/eventTypes: [ADD, UPDATE]/' <<<"$ci")"
 contract_refuses "a completed source without the completed label" "sends one ADD when a verify Workflow starts" \
@@ -1091,6 +1110,19 @@ status_refuses "a Workflow of another commit" agent-forge-verify-a \
 status_refuses "a Workflow of a repository that runs in another namespace" agent-forge-verify-a \
   "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded '.spec.arguments.parameters[0].value = "opspresso/agent-plugins"
     | .metadata.labels["ci.opspresso.com/repo"] = "agent-plugins" | .spec.workflowTemplateRef.name = "agent-plugins-verify"')"
+# At its start the EventSource sends every kept completed verify Workflow again: one that finished over 6 hours ago is
+# marked late (post checks the commit's current status first), one that finished in that time is not.
+status_expect "ci-status reads a verify Workflow that finished over 6 hours ago" \
+  '["failure","Verify failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed '.status.finishedAt = "2026-01-01T00:10:00Z"')"
+if [ -e "$status_dir/read/work/late" ]; then pass "ci-status marks a verify Workflow that finished over 6 hours ago as late"
+else fail "ci-status marks a verify Workflow that finished over 6 hours ago as late ($(cat "$status_dir/read/log"))"; fi
+recent=$(date -u -v-5H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '-5 hours' +%Y-%m-%dT%H:%M:%SZ)
+status_expect "ci-status reads a verify Workflow that finished in the last 6 hours" \
+  '["failure","Verify failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed ".status.finishedAt = \"$recent\"")"
+if [ ! -e "$status_dir/read/work/late" ]; then pass "ci-status does not mark a verify Workflow that finished in the last 6 hours"
+else fail "ci-status does not mark a verify Workflow that finished in the last 6 hours"; fi
 # The GitHub stub: it records each request and returns a token, then the status code in $STATUS_CODE for the status.
 cat > "$status_dir/github.py" <<'STUB'
 import http.server, json, os, sys
@@ -1117,6 +1149,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             code = int(os.environ["STATUS_CODE"])
             self.respond(code, {"message": "stub"} if code >= 400 else {})
 
+    def do_GET(self):
+        self.record()
+        code = int(os.environ.get("GET_CODE", "200"))
+        if code >= 400:
+            return self.respond(code, {"message": "stub"})
+        current = os.environ.get("CURRENT_STATE", "")
+        statuses = [{"context": "other/check", "state": "failure"}]
+        if current:
+            statuses.insert(0, {"context": "argo/verify", "state": current})
+        self.respond(200, {"state": "pending", "statuses": statuses})
+
     def do_DELETE(self):
         self.record()
         self.respond(204)
@@ -1141,7 +1184,7 @@ status_post() {
     "$SHA_A" > "$status_dir/status.json"
   mkdir -p "$status_dir/lib"
   sed -e "s|https://api.github.com|http://127.0.0.1:$port|; s|/github-app/key|$status_dir/key|" charts/ci/files/github_app.py > "$status_dir/lib/github_app.py"
-  sed -e "s|/opt/ci|$status_dir/lib|; s|/work/status.json|$status_dir/status.json|" <<<"$status_post" > "$status_dir/post.py"
+  sed -e "s|/opt/ci|$status_dir/lib|; s|/work/status.json|$status_dir/status.json|; s|/work/late|$status_dir/late|" <<<"$status_post" > "$status_dir/post.py"
   GITHUB_APP_ID=123456 GITHUB_APP_INSTALLATION_ID=7654321 python3 -I -B "$status_dir/post.py" > "$status_dir/out" 2>&1; code=$?
   kill "$pid"; wait "$pid" 2>/dev/null || true
   return $code
@@ -1166,6 +1209,28 @@ if status_post 201; then
 else
   fail "ci-status posts a status ($(cat "$status_dir/out"))"
 fi
+# A late verify Workflow: the commit's final status stays; none or pending is set.
+touch "$status_dir/late"
+for current in success failure error; do
+  if CURRENT_STATE=$current status_post 201; then
+    expect "ci-status keeps a final $current status for a late verify Workflow" '^\["POST","GET","DELETE"\]$' \
+      "$(jq -cs 'map(.method)' "$status_dir/requests")"
+  else fail "ci-status keeps a final $current status for a late verify Workflow ($(cat "$status_dir/out"))"; fi
+done
+expect "ci-status reads the combined status of the commit for a late verify Workflow" \
+  "^\\[\"GET\",\"/repos/opspresso/agent-forge/commits/$SHA_A/status\\?per_page=100\"\\]$" \
+  "$(jq -cs '.[1] | [.method, .path]' "$status_dir/requests")"
+if GET_CODE=500 status_post 201; then fail "ci-status fails when it cannot read the commit's status"; else
+  expect "ci-status revokes the token when it cannot read the commit's status" '^\["POST","GET","DELETE"\]$' \
+    "$(jq -cs 'map(.method)' "$status_dir/requests")"
+fi
+for current in pending ""; do
+  if CURRENT_STATE=$current status_post 201; then
+    expect "ci-status sets a status over '${current:-none}' for a late verify Workflow" '^\["POST","GET","POST","DELETE"\]$' \
+      "$(jq -cs 'map(.method)' "$status_dir/requests")"
+  else fail "ci-status sets a status over '${current:-none}' for a late verify Workflow ($(cat "$status_dir/out"))"; fi
+done
+rm -f "$status_dir/late"
 if status_post 422; then fail "ci-status fails when GitHub refuses the status"; else
   expect "ci-status revokes the token when GitHub refuses the status" '^\["POST","POST","DELETE"\]$' \
     "$(jq -cs 'map(.method)' "$status_dir/requests")"

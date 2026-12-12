@@ -390,7 +390,7 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
 
 | 단계 | 위치 | 하는 일 | 권한 |
 | --- | --- | --- | --- |
-| EventSource `ci-workflows` | `agent-ci` | `agent-ci`·`agent-ci-docker`의 verify Workflow가 시작할 때와 끝날 때 ADD 이벤트를 하나씩 받습니다. | `ci-watch`: 두 namespace의 workflows get·list·watch |
+| EventSource `ci-workflows` | `agent-ci` | `agent-ci`·`agent-ci-docker`의 verify Workflow가 시작할 때와 끝날 때 ADD 이벤트를 하나씩 받습니다. 자기가 시작할 때는 남아 있는 완료된 verify Workflow마다 이벤트를 하나씩 다시 보냅니다. | `ci-watch`: 두 namespace의 workflows get·list·watch |
 | Sensor `ci-status` | `agent-ci` | 이벤트마다 Workflow `ci-status`를 만듭니다. verify Workflow 하나에 두 개입니다. | `ci-status-sensor`: `agent-release`의 workflows create |
 | Workflow `ci-status` | `agent-release` | verify Workflow를 다시 읽고 commit status를 게시합니다. | `ci-status`: 두 namespace의 workflows get·list, App 개인 키 |
 
@@ -433,7 +433,7 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
   Argo 4.1.6은 main container의 volume mount를 Argo `wait` container에 복사하지만(`addOutputArtifactsVolumes`), init container의 mount는 복사하지 않습니다.
   그래서 App 키는 `wait` container에 가지 않습니다. 로그는 init container `read`·`post`에 있습니다.
   init container가 실행 중인 Pod는 `Pending`이므로, 그 Pod가 지워지면 Argo가 같은 이름으로 다시 만듭니다([Sandbox pin 갱신](#sandbox-pin-갱신)의 실패 처리).
-- `post`(App 키)는 `core-2c`에서만, EventSource와 Sensor는 CI NodePool 밖에서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
+- `post`(App 키)는 `core-2c`에서만 실행합니다. EventSource와 Sensor는 CI NodePool 밖에서 실행하고, EventSource `ci-workflows`는 `core-2c`에 자리가 있으면 거기서 실행합니다. `agent-ci`의 Role은 Argo 자원만 다루므로 `agent-ci`의 어떤 Pod도 다른 Pod의 token을 읽지 못합니다.
   admission policy `agent-release-pods`는 App 개인 키를 `ci-status`와 `ci-release-propose`(pin 갱신)에만 허용합니다.
 
 - Workflow `ci-status`는 성공하면 10분, 실패하면 3일(EventBus stream의 `maxAge`와 같음) 뒤 지워집니다.
@@ -442,15 +442,23 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
 **상태가 갱신되지 않는 경우:** 다음 경우 commit status가 마지막 값(`pending`)에 머물거나 아예 없습니다.
 required check는 통과하지 않으므로 merge는 막힙니다(fail-closed).
 
-- EventSource가 다시 시작하기 전에 만든 verify Workflow: EventSource는 자기가 시작하기 전에 만든 Workflow의 이벤트를 버립니다(`afterStart: true`).
-  그래서 재시작 전에 시작해 재시작 뒤에 끝난 Workflow는 결과가 게시되지 않습니다. 재시작이 남은 Workflow를 모두 다시 게시하지 않게 하려는 선택입니다.
-  verify Workflow는 7~14일 남으므로 재시작마다 Workflow `ci-status`가 수십 개 생깁니다.
+- EventSource가 멈춰 있는 동안 만들어진 verify Workflow: 그 Workflow의 `pending`은 게시되지 않습니다(시작 이벤트는 `afterStart: true`).
+  결과는 게시됩니다. 완료 이벤트는 `afterStart: false`라서, EventSource가 시작할 때 남아 있는 완료된 verify Workflow마다
+  이벤트를 하나씩 다시 보냅니다. 끝난 지 6시간이 넘은 verify Workflow이면 Workflow `ci-status`는 그 commit에 최종 `argo/verify`
+  상태(success·failure·error)가 없을 때만, 즉 상태가 없거나 `pending`일 때만 게시합니다. verify Workflow는 성공하면 7일, 실패하면
+  14일 남으므로, 오래된 commit은 남은 Workflow가 마지막 게시 때와 다를 수 있습니다. 그래서 최종 상태는 바꾸지 않습니다.
+  재시작마다 남아 있는 verify Workflow 수만큼(수십 개) Workflow `ci-status`가 생기고, 오래된 것은 상태만 확인하고 끝납니다.
+  재시작을 줄이려고 EventSource는 `core-2c`(on-demand, consolidation 없음)를 우선 사용합니다.
+- EventBus가 이벤트를 받지 못한 경우: EventSource는 게시를 다섯 번(1초 간격) 시도한 뒤 이벤트를 버립니다. JetStream은 replica 셋 중
+  둘이 있어야 동작하므로, replica는 노드마다 하나씩만 둡니다(required anti-affinity). 노드 하나를 잃어도 동작합니다.
 - Workflow `ci-status`가 실패한 경우: GitHub API 오류가 재시도 3번 뒤에도 계속되면 실패합니다. 실패한 Workflow는 3일 남습니다.
   `kubectl -n agent-release get workflows -l ci.opspresso.com/pipeline=status`로 확인합니다.
 - retry한 verify Workflow: 다시 끝날 때 결과를 게시하지만, retry가 시작할 때 `pending`으로 바꾸지는 않습니다.
 
 복구: verify Workflow를 같은 arguments로 다시 실행하거나, 다음 명령으로 상태를 다시 게시합니다. Workflow `ci-status`는 그 commit의
 verify Workflow를 다시 읽고, `event`·`base` 묶음마다 최신 Workflow 중 가장 나쁜 결과를 게시합니다.
+지정한 verify Workflow가 끝난 지 6시간이 넘었으면, 상태가 없거나 `pending`일 때만 게시합니다. 이미 success·failure·error이면 바꾸지 않고
+`post` 로그에 `argo/verify stays <상태>`를 남깁니다. 오래된 commit의 최종 상태를 바꾸려면 verify Workflow를 `argo resubmit`으로 다시 실행합니다.
 
 ```bash
 # verify Workflow 찾기
