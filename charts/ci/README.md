@@ -407,7 +407,14 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
   2. `spec.workflowTemplateRef`가 정확히 `{name: <저장소>-verify}`입니다.
   3. `sha` argument가 Sensor가 넘긴 commit과 같습니다.
   4. `ci.opspresso.com/` label이 template이 붙이는 `repo`·`pipeline: verify`·`sha` 세 개와 정확히 같습니다.
-- 같은 commit의 verify Workflow 중 가장 나중에 만든 Workflow의 현재 phase를 게시합니다. 이전 실행의 결과가 새 실행의 결과를 덮어쓰지 않습니다.
+- 같은 commit의 verify Workflow를 `event`·`base` 인자별로 묶고, 묶음마다 가장 나중에 만든 Workflow만 봅니다. 이전 실행의 결과가 새 실행의 결과를 덮어쓰지 않습니다.
+- 그중 가장 나쁜 결과를 게시합니다. 순서는 failure, error, 끝나지 않음(pending), success입니다. 같은 commit이라도 push와 pull request,
+  또는 base가 다른 pull request는 검사 범위가 다를 수 있습니다. 그래서 느슨한 실행의 success가 엄격한 실행의 failure를 가리지 않습니다.
+- `base`는 branch 이름이 아니라 event 때의 base branch tip commit입니다(Sensor가 `pull_request.base.sha`를 넘깁니다). 그래서 main이
+  움직인 뒤 다시 실행된 pull request는 새 묶음이 되고, 이전 묶음의 실패가 남습니다.
+- 실패한 묶음은 같은 arguments로 다시 실행해 통과해야 success가 됩니다. `argo resubmit`(또는 `argo retry`)은 arguments를 그대로 씁니다.
+  `argo submit --from workflowtemplate/<repo>-verify`로 `repo`·`sha`만 넘기면 `event`·`base`가 없는 별도 묶음이 되어 실패를 지우지 못합니다.
+  이전 묶음의 실패가 더는 의미 없으면(예: base tip이 바뀐 pull request) 새 commit을 push합니다.
 
   | phase | state | description |
   | --- | --- | --- |
@@ -442,7 +449,8 @@ required check는 통과하지 않으므로 merge는 막힙니다(fail-closed).
   `kubectl -n agent-release get workflows -l ci.opspresso.com/pipeline=status`로 확인합니다.
 - retry한 verify Workflow: 다시 끝날 때 결과를 게시하지만, retry가 시작할 때 `pending`으로 바꾸지는 않습니다.
 
-복구: verify Workflow를 다시 실행하거나, 다음 명령으로 상태를 다시 게시합니다. Workflow `ci-status`는 그 commit의 최신 verify Workflow를 다시 읽습니다.
+복구: verify Workflow를 같은 arguments로 다시 실행하거나, 다음 명령으로 상태를 다시 게시합니다. Workflow `ci-status`는 그 commit의
+verify Workflow를 다시 읽고, `event`·`base` 묶음마다 최신 Workflow 중 가장 나쁜 결과를 게시합니다.
 
 ```bash
 # verify Workflow 찾기

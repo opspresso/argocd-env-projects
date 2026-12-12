@@ -180,7 +180,8 @@ spec:
 {{- /*
 The event is a hint, as the webhook payload is: the Sensor passes the namespace and name of the verify Workflow and the
 commit of its arguments, each through an anchored filter that cannot match a brace, and Workflow ci-status re-reads the
-Workflow and checks that ci-sensor made it. The repository argument and the template must be exactly one of the
+Workflow and checks its repository, template, commit and labels. Only ci-sensor can create a Workflow in a verify
+namespace (RBAC, scripts/ci_contract.py). The repository argument and the template must be exactly one of the
 repositories of that namespace; no label or other text of the Workflow reaches a parameter.
 */}}
 apiVersion: argoproj.io/v1alpha1

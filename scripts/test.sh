@@ -633,6 +633,18 @@ fails "the release secrets role is the one the store policy pins" "must name rol
   helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=arn:aws:iam::123456789012:role/other
 fails "the App key role is the one the store policy pins" "must name role agent-release-github-app" \
   helm template ci charts/ci "${ci_set[@]}" --set githubApp.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-secrets
+# A YAML number in a values file reaches Helm as a float, as --set-json gives it.
+numeric_set=(); for arg in "${ci_set[@]}"; do case $arg in githubApp.id=*|githubApp.installationId=*) unset 'numeric_set[${#numeric_set[@]}-1]' ;; *) numeric_set+=("$arg") ;; esac; done
+numeric_ids=$(helm template ci charts/ci "${numeric_set[@]}" --set-json githubApp.id=6177705 --set-json githubApp.installationId=191902836 \
+  | yq 'select(.metadata.name == "ci-github-app") | .data.id + " " + .data.installation-id')
+same "App IDs given as YAML numbers render as decimal strings" "6177705 191902836" "$numeric_ids"
+fails "an App ID that is not a positive integer is refused" "githubApp.id must be a positive integer" \
+  helm template ci charts/ci "${ci_set[@]}" --set-string githubApp.id=12a
+# int64 truncates a fraction and saturates past 2^63; neither may pass as another ID.
+fails "an App ID with a fraction is refused, not truncated" "githubApp.id must be a positive integer" \
+  helm template ci charts/ci "${numeric_set[@]}" --set-json githubApp.id=6177705.5 --set-json githubApp.installationId=191902836
+fails "an App ID past int64 is refused, not saturated" "githubApp.installationId must be a positive integer" \
+  helm template ci charts/ci "${numeric_set[@]}" --set-json githubApp.id=6177705 --set-json githubApp.installationId=1e20
 fails "the release publishes to the ECR repository agent-forge only" "release.registry must be" \
   helm template ci charts/ci "${ci_set[@]}" --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
 fails "the release has no publish mode yet" "release.mode must be off or dry" \
@@ -908,6 +920,9 @@ for d in docs:
 print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
 contract_refuses "a release Workflow policy that admits an entrypoint" "a Workflow sets workflowTemplateRef by name" \
   "$(sed "s/request.operation == 'CREATE' ? \['workflowTemplateRef', 'arguments'\]/request.operation == 'CREATE' ? ['workflowTemplateRef', 'arguments', 'entrypoint']/" <<<"$ci")"
+contract_refuses "a release Workflow policy that lets ci-status-sensor start a release" \
+  "agent-release-workflows: a Workflow sets workflowTemplateRef by name" \
+  "$(sed "s/:ci-status-sensor': 'ci-status'/:ci-status-sensor': 'agent-forge-release'/" <<<"$ci")"
 contract_refuses "a release Workflow policy that only warns" "agent-release-workflows: exists with the release, denies" \
   "$(sed '/^  policyName: agent-release-workflows$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
 contract_refuses "a SecretStore policy that misses additional roles" "finds the role in every AWS role field" \
@@ -1033,6 +1048,22 @@ newer=$(verify agent-forge-verify-b 2026-01-01T00:05:00Z Running)
 status_expect "ci-status reports the newest verify Workflow of the commit, not the one of the event" \
   '["pending","Verify has not finished","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-b"]' \
   agent-forge-verify-a "$older" "$newer"
+# The same commit on a push (event push, no base) and in a pull request (event pull_request, base main).
+on_push='.spec.arguments.parameters += [{name: "event", value: "push"}, {name: "base", value: ""}]'
+on_pr='.spec.arguments.parameters += [{name: "event", value: "pull_request"}, {name: "base", value: "main"}]'
+status_expect "ci-status keeps the failure of a push run that a later pull request run passes" \
+  '["failure","Verify failed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
+  agent-forge-verify-b "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed "$on_push")" \
+  "$(verify agent-forge-verify-b 2026-01-01T00:05:00Z Succeeded "$on_pr")"
+status_expect "ci-status reports success when the newest run of each event passed" \
+  '["success","Verify passed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-c"]' \
+  agent-forge-verify-c "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Failed "$on_push")" \
+  "$(verify agent-forge-verify-b 2026-01-01T00:05:00Z Succeeded "$on_pr")" \
+  "$(verify agent-forge-verify-c 2026-01-01T00:10:00Z Succeeded "$on_push")"
+status_expect "ci-status reports pending while one event's newest run has not finished" \
+  '["pending","Verify has not finished","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-b"]' \
+  agent-forge-verify-b "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded "$on_push")" \
+  "$(verify agent-forge-verify-b 2026-01-01T00:05:00Z Running "$on_pr")"
 status_expect "ci-status reports a passed verify Workflow as success" \
   '["success","Verify passed","https://workflows.example.dev/workflows/agent-ci-docker/agent-forge-verify-a"]' \
   agent-forge-verify-a "$(verify agent-forge-verify-a 2026-01-01T00:00:00Z Succeeded)"

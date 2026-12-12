@@ -713,12 +713,21 @@ if workflows_policy:
           and not spec.get("matchConditions"))
     variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
     validations = [flat(v["expression"]) for v in spec["validations"]]
+    # Each Sensor account starts only its own template: ci-status-sensor never a release, ci-sensor never a commit status.
+    status_on = any(s["metadata"]["name"] == STATUS for s in objects("Sensor"))
+    sensor_templates = (f"{{'system:serviceaccount:{RELEASE}:ci-sensor': 'agent-forge-release'"
+                        + (f", 'system:serviceaccount:{RELEASE}:ci-status-sensor': 'ci-status'" if status_on else "") + "}")
     check(f"{WORKFLOWS_POLICY}: a Workflow sets workflowTemplateRef by name and parameter arguments without a double brace; "
+          "a Sensor account starts only its own template; "
           "an update keeps both and may only stop or suspend, and a finished Workflow stays finished",
           variables == {"spec": "has(object.spec) ? object.spec : {}", "fields": "request.operation == 'CREATE' ? "
-                        "['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']"}
+                        "['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']",
+                        "sensorTemplates": sensor_templates}
           and validations == ["variables.spec.all(k, k in variables.fields)",
                               "has(variables.spec.workflowTemplateRef) && variables.spec.workflowTemplateRef.all(k, k == 'name')",
+                              flat("""request.operation != 'CREATE' || !(request.userInfo.username in variables.sensorTemplates)
+                                || (has(variables.spec.workflowTemplateRef) && has(variables.spec.workflowTemplateRef.name)
+                                && variables.spec.workflowTemplateRef.name == variables.sensorTemplates[request.userInfo.username])"""),
                               "!has(variables.spec.arguments) || variables.spec.arguments.all(k, k == 'parameters')",
                               flat("""!has(variables.spec.arguments) || !has(variables.spec.arguments.parameters)
                                 || variables.spec.arguments.parameters.all(p, p.all(k, k in ['name', 'value', 'default'])
