@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | `opspresso/agent-plugins` | `agent-plugins-verify` | `agent-ci` |
 | `opspresso/agent-forge` | `agent-forge-verify` | `agent-ci-docker`. Kubernetes 검사의 Sandbox Job은 `agent-ci-forge` |
+| `opspresso/agent-forge` 릴리즈 태그 | `agent-forge-release` | `agent-release`([릴리즈](#릴리즈)) |
 
 ## 흐름
 
@@ -161,12 +162,110 @@ taint만 허용하므로 `ci-docker`·`gha-runners`·Agent Forge Sandbox pool에
 `kubernetesCheck.maxPods`는 terraform-env-opsp `ci_sandbox_max_pods`와 같게 유지합니다. NodePool `ci-sandboxes`의 node 한도가 이 값에서 나옵니다.
 scratch ECR 저장소 `agent-ci/agent-forge-sandbox`의 image는 push 후 3일이 지나면 지워집니다.
 
+## 릴리즈
+
+agent-forge의 새 릴리즈 태그 `vX.Y.Z`는 Workflow `agent-forge-release`를 시작합니다. 지금은 `release.mode: dry`입니다.
+gate와 build만 실행하고, image를 게시하거나 배포하지 않습니다. 게시는 GitHub Actions `release.yml`이 계속 합니다.
+
+**시작 조건:** Sensor `agent-forge-release`는 다음 조건을 모두 만족하는 `push` 이벤트만 받습니다.
+- `ref`가 `refs/tags/vMAJOR.MINOR.PATCH`입니다. 앞자리 0과 접미사는 받지 않습니다.
+- `created: true`이고 `deleted: false`입니다. 옮긴 태그와 지운 태그는 받지 않습니다.
+- 전달하는 값은 `repo`·`ref`·`hint`(push 이벤트의 `after`, 태그가 가리킨 객체)뿐입니다.
+- GitHub는 태그를 한 번에 3개보다 많이 push하면 push 이벤트를 보내지 않습니다. 릴리즈 태그는 하나씩 push합니다.
+
+**step과 권한:**
+
+| step | 실행하는 코드 | 자격 증명 | 노드 |
+| --- | --- | --- | --- |
+| `gate` | 없음(git, jq, kubectl) | `checkout` init container만 deploy key. 나머지 container는 `ci-release-gate` token(`agent-ci-docker`의 Workflow 읽기만) | CI NodePool이 아닌 arm64 노드 |
+| `build` | 태그 commit의 Dockerfile(`RUN` 포함) | 없음. ServiceAccount `ci-release-build`(Role 없음). deploy key·AWS 권한·Kubernetes token 없음 | `ci-release`(taint `opspresso.com/ci-release`) |
+
+gate는 commit이 통과하면 그 commit의 파일(`git archive`)과 SHA를 handoff claim에 씁니다. build는 GitHub에 접근하지 않고 이 claim에서 소스를 읽습니다.
+
+**gate가 확인하는 것:** 하나라도 맞지 않으면 Workflow가 실패합니다.
+1. 태그가 push 이벤트의 `hint`와 같은 객체를 가리킵니다. 그 사이에 옮긴 태그는 거부합니다.
+2. 태그의 commit이 main의 조상입니다.
+3. 그 commit의 `package.json` `version`이 태그(`v` 제외)와 같습니다.
+4. 검증 근거가 있습니다. `agent-ci-docker`의 verify Workflow 중 하나가 `Succeeded`이고 `checks`·`runtime`·`publish`·`kubernetes`가 모두 `Succeeded`입니다. `Skipped`는 통과가 아닙니다.
+   - 그 Workflow의 commit은 태그 commit이거나, 같은 tree를 가진 commit(main에 그대로 들어간 PR head)입니다.
+   - 태그 commit의 verify가 아직 없거나 실행 중이면 최대 70분 기다립니다.
+   - 태그 commit의 verify가 모두 끝났는데 통과한 것이 없으면 바로 실패합니다. verify Workflow를 `argo retry`로 다시 실행한 뒤 이 Workflow를 다시 실행합니다.
+     릴리즈 Workflow는 `argo retry -n agent-release <Workflow>`나 `argo resubmit -n agent-release <Workflow>`로 다시 실행합니다.
+     `-p`(parameter)나 `--entrypoint` 없이 실행합니다. 둘 다 같은 template과 arguments로 다시 실행합니다.
+     policy `agent-release-workflows`는 `argo retry -p`(arguments 변경)와 `--entrypoint`를 거부합니다. `argo resubmit -p`는 거부되지 않지만 다른 태그의 릴리즈가 되므로 쓰지 않습니다.
+
+**build:** gate가 넘긴 소스로 두 image를 `linux/arm64`로 build하고 `org.opencontainers.image.revision` label에 commit을 넣습니다.
+- application image(`.`)와 full Sandbox image(`sandbox`, `--target full`)를 만듭니다.
+- 공통 서비스 릴리즈(agent-platform `service-release.yml`)와 같은 검사를 실행합니다. 검사는 application의 `process.arch`, 두 image의 revision label, Sandbox의 `node`·`git`·`codex`·`claude`·`opencode` 버전과 `/opt/workspace` 파일입니다.
+- 마지막에 두 image의 작업 디렉터리와 `/opt`의 파일 목록(경로, 권한, 크기) SHA-256을 출력합니다.
+
+**dry 실행 비교:** GitHub가 같은 태그로 게시한 `v<x>`·`sandbox-v<x>`와 비교합니다.
+build는 재현되지 않으므로 digest는 비교하지 않습니다. 로컬에서 같은 명령을 실행해 파일 목록 값이 같은지 확인합니다.
+
+```bash
+image=<ECR>/agent-forge:v<x>   # Sandbox는 :sandbox-v<x>
+docker run --platform linux/arm64 --rm --network none --entrypoint sh "$image" -c \
+  'find "$PWD" /opt -xdev \( -type f -o -type l \) -print0 | xargs -0 stat -c "%n %a %s" | LC_ALL=C sort | sha256sum'
+```
+
+**격리:**
+- namespace `agent-release`에서는 PR 코드를 실행하지 않습니다. Workflow는 `ci-sensor`만 만들고, Sensor는 `workflowTemplateRef`와 `arguments`만 넣습니다.
+  admission policy `agent-release-workflows`는 이 namespace의 Workflow가 `spec.workflowTemplateRef`(이름만)와 `spec.arguments`만 갖게 합니다.
+  arguments는 parameter(`name`·`value`·`default`)만 받고, 값과 기본값에 `{{`·`}}`가 있으면 거부합니다. controller가 arguments도 template으로 치환하기 때문입니다.
+  `entrypoint`로 gate를 건너뛸 수 없습니다. 변경은 `shutdown`·`suspend`만 허용하고, template과 arguments는 바꿀 수 없습니다.
+- `build`는 privileged dind로 노드 root를 얻을 수 있습니다. 노드 root는 그 노드에 있는 Pod의 volume과 노드 자격 증명을 읽을 수 있습니다.
+  PR 코드가 노드 root를 얻을 수 있는 `ci-docker`에서는 release image를 build하지 않습니다.
+- admission policy `agent-release-pods`가 이 namespace의 Pod를 다음과 같이 제한합니다. k3s v1.37.3에서 Argo v4.1.6이 만든 gate·build Pod가 허용되고, 규칙을 하나씩 어긴 Pod가 거부되는 것을 확인했습니다.
+  - CI 노드에서 실행될 수 있는 Pod는 자격 증명이 없어야 합니다. 이런 Pod는 NodePool `ci-release`·`ci-docker`·`ci-sandboxes`의 taint(`opspresso.com/ci-release`, `opspresso.com/ci-docker`, `agent-forge/workspace`)나 모든 taint를 허용하거나, `ci-release`를 고른 Pod입니다.
+    자격 증명이 없는 Pod는 `ci-release-build`로 실행하고, ServiceAccount token과 image pull Secret이 없으며, volume은 emptyDir·claim·image와 executor token뿐입니다.
+  - 자격 증명이 없는 Pod는 반드시 `ci-release`를 고릅니다. 그래서 저장소 코드는 다른 pool의 노드에서 실행되지 않습니다.
+  - privileged container와 host network·PID·IPC는 자격 증명이 없는 Pod만 씁니다. hostPath는 어떤 Pod도 쓰지 않습니다.
+  - 그 밖의 Pod는 required node affinity로 `ci-release`·`ci-docker`·`ci-sandboxes`를 피합니다. 자격 증명을 가진 Pod는 저장소 코드가 실행된 노드에 가지 않습니다.
+    CI 노드의 kubelet은 자기 노드의 pool label을 바꿀 수 있으므로 실제 장벽은 taint입니다. 자격 증명을 가진 Pod는 CI taint를 허용하지 않습니다.
+  - executor token 외의 Secret volume은 그것이 필요한 ServiceAccount만 mount합니다. 지금은 `release-checkout-agent-forge`를 `ci-release-gate`만 mount합니다.
+  - projected volume과 env로 Secret을 읽지 않습니다. 노드 이름으로 Pod를 배치하지 않고, ephemeral container를 붙이지 않습니다.
+  - 이 namespace의 Role은 Secret을 읽지 않고, ClusterRole을 binding하지 않습니다(`scripts/ci_contract.py`).
+- executor token(`ci-release.service-account-token`)은 Argo 4.1.6이 build Pod의 init·wait container에도 mount합니다. 이 token의 권한은 이 namespace의 WorkflowTaskResult create·patch뿐입니다.
+  - `ci-release` 노드의 root는 이 token으로 어떤 릴리즈 Workflow의 step 결과든 바꿔 보고할 수 있습니다. policy `agent-ci-task-results`는 그 결과의 `{{`·`}}`와 output artifact를 거부합니다.
+  - 그래서 step 출력을 읽는 step은 없습니다. 모든 step은 태그를 Workflow parameter에서 받고, build는 gate가 claim에 쓴 소스와 commit을 씁니다. build는 자기 image를 어차피 제어합니다.
+- 자격 증명은 SecretStore `agent-release`로만 읽습니다. 이 store는 역할 `agent-release-secrets`로 Secrets Manager `/agent-release/checkout-agent-forge`만 읽습니다(terraform-env-opsp).
+  ClusterSecretStore `secrets-manager`는 이 namespace를 허용하지 않습니다. 이 경로는 그 store의 `/k8s/*` 밖에 있습니다.
+- **trust의 한계:** 역할 `agent-release-secrets`의 trust는 External Secrets controller의 역할(`pod-role--external-secrets`)입니다. 그래서 trust는 SecretStore를 구분하지 못합니다.
+  controller가 처리하는 어느 namespace의 SecretStore든 이 역할을 지정할 수 있습니다.
+  - SecretStore·ClusterSecretStore를 만들 수 있는 주체는 AppProject `ci` 밖에도 있습니다(argocd-env-addons `charts/argo-cd`).
+    - AppProject `apps`·`addons`: 모든 namespace와 cluster 범위의 모든 종류
+    - AppProject `projects`: `app-*` namespace의 모든 namespaced 종류
+    - Argo CD local account `mcp`: 모든 project에서 application을 만들고 sync합니다.
+    - cluster admin
+  - admission policy `agent-release-secret-stores`는 위 주체 모두에 적용됩니다. controller가 이 역할을 assume하게 하는 객체를 `agent-release`의 SecretStore로만 허용합니다.
+    - 확인하는 필드는 External Secrets 2.15 CRD의 AWS 역할 필드 전부입니다: store의 `provider.aws.role`·`additionalRoles`, generator `ECRAuthorizationToken`·`STSSessionToken`의 `role`, `ClusterGenerator`의 같은 두 spec.
+    - ClusterSecretStore, 다른 namespace의 SecretStore, 이 역할을 쓰는 generator는 거부합니다.
+    - 역할 문자열에 역할 이름이 들어 있으면(대소문자, partition, path, 앞뒤 공백·줄바꿈과 무관) 이 역할로 봅니다. `release.secretsRoleArn`이 다른 역할을 가리키면 chart 렌더링이 실패합니다.
+    - 이 policy는 릴리즈 mode와 관계없이 항상 렌더링합니다. 릴리즈를 꺼도 IAM 역할과 그 trust는 남기 때문입니다.
+  - `scripts/ci_contract.py`도 이 chart가 SecretStore를 `agent-release`에만 두는지 검사합니다.
+- 이 namespace의 checkout key는 `agent-ci-docker`의 key와 다른 읽기 전용 deploy key입니다(`/agent-release/checkout-agent-forge`).
+
+**배포 조건:** 릴리즈는 `release.registry`가 있을 때만 렌더링됩니다. argocd-env-addons가 AppProject `ci`의 `agent-release` 허용과 함께 이 값을 넘깁니다.
+그 전에는 이 chart가 `agent-release`의 리소스를 만들지 않습니다. AppProject `ci`는 policy `agent-release-pods`·`agent-release-workflows`·`agent-release-secret-stores`와 그 binding도 이름으로 허용해야 합니다. 허용하지 않으면 동기화가 실패합니다.
+dry 실행 전에 terraform-env-opsp `demo/7-eks-shared`(역할 `agent-release-secrets`, NodePool `ci-release`)와 terraform-env-demo `demo/4-role`(External Secrets의 assume 허용)을 apply하고, checkout key를 Secrets Manager에 저장합니다.
+
+**자격 증명 만들기:** 관리자가 `scripts/agent-release-keys.sh`를 한 번 실행합니다.
+- 필요 조건: 계정 396608815058의 AWS 자격 증명, opspresso/agent-forge의 admin 권한이 있는 `gh`.
+- 만드는 것: Secrets Manager `/agent-release/checkout-agent-forge`(agent-forge 읽기 전용 deploy key). 공개 키는 agent-forge의 deploy key로 등록합니다.
+- dry 실행에 필요한 것은 이 key뿐입니다. 역할 `agent-release-secrets`도 이 secret 하나만 읽습니다.
+  GitHub App 키와 argocd-env-apps 키는 그것을 쓰는 step과 함께, secret마다 다른 역할로 추가합니다.
+- 개인 키는 출력하지 않고 명령줄 인자로도 넘기지 않습니다. 같은 이름의 secret이나 deploy key가 이미 있으면 아무것도 만들지 않고 멈춥니다.
+- 값은 기본 key `aws/secretsmanager`로 암호화합니다. 역할 `agent-release-secrets`에는 다른 KMS key 권한이 없습니다.
+
+**남은 단계:** `publish`(prod ECR), `deploy`(argocd-env-apps), `verify-prod`, GitHub Release는 다음 변경에서 추가합니다.
+`release.mode: publish`는 그 변경과 dry 실행 한 번이 더 성공한 뒤 켭니다.
+
 ## 결과 확인
 
 저장소 쪽 안내(merge 기준, Workflow 찾기, 로그 위치)는 각 저장소 README의 Validation 절에 있습니다(예: agent-plugins
 [Validation](https://github.com/opspresso/agent-plugins#validation)). 이 절과 내용을 맞춥니다.
 
-Workflow는 성공하면 7일, 실패하면 14일 남습니다. 로그는 Loki에서도 볼 수 있습니다. `agent-forge-verify`는 끝난 Pod를 바로 지우므로
+verify Workflow는 성공하면 7일, 실패하면 14일 남습니다. 릴리즈 Workflow `agent-forge-release`는 태그의 기록이므로 결과와 관계없이 30일 남습니다. 로그는 Loki에서도 볼 수 있습니다. `agent-forge-verify`는 끝난 Pod를 바로 지우므로
 그 출력은 Loki에서만 읽을 수 있습니다. merge 전에 PR head commit의 Workflow가 `Succeeded`인지 확인합니다.
 Workflow의 namespace는 이 문서 처음의 표에 있습니다.
 
@@ -226,16 +325,19 @@ argocd-env-addons가 이 chart를 배포합니다.
 - ApplicationSet `agent-ci`(`addons/eks/agent-ci.yaml`): 이 chart를 namespace `agent-ci`에 동기화합니다. 클러스터 값 `hooks.host`,
   `apiServer.cidrs`, `scratchRegistry`는 argocd-env-addons `env/eks-demo.yaml`에서 `helm.valuesObject`로 받습니다.
   namespace `agent-ci`는 `CreateNamespace=true`로 만들고, label `pod-security.kubernetes.io/enforce: baseline`은 `managedNamespaceMetadata`가 붙입니다.
-- namespace `agent-ci-docker`와 `agent-ci-forge`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
+  릴리즈 값 `release.registry`, `release.secretsRoleArn`도 같은 방법으로 받습니다([릴리즈](#릴리즈)).
+- namespace `agent-ci-docker`, `agent-ci-forge`, `agent-release`는 이 chart가 만듭니다. annotation `Prune=false,Delete=false`가 있으므로 chart에서 빠져도
   Argo CD가 지우지 않습니다.
-- AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`와 ValidatingAdmissionPolicy·
+- AppProject `ci`(`charts/argo-cd`): cluster 범위에서는 Namespace `agent-ci`·`agent-ci-docker`·`agent-ci-forge`·`agent-release`와 ValidatingAdmissionPolicy·
   ValidatingAdmissionPolicyBinding `agent-ci-forge-sandboxes`·`agent-ci-task-results`만 허용합니다. namespace 안에서는 이 chart가 만드는 종류만 허용합니다.
-  chart에 새 종류를 추가하면 AppProject `ci`에도 추가합니다.
-- external-secrets: ClusterSecretStore `secrets-manager`가 `agent-ci`와 `agent-ci-docker`를 허용합니다.
+  chart에 새 종류를 추가하면 AppProject `ci`에도 추가합니다. `agent-release`의 SecretStore 종류도 여기서 허용합니다.
+- external-secrets: ClusterSecretStore `secrets-manager`가 `agent-ci`와 `agent-ci-docker`를 허용합니다. `agent-release`는 허용하지 않습니다.
 
 terraform-env-opsp가 AWS 자원을 만듭니다.
 
-- `demo/7-eks-shared`: Pod Identity `agent-ci-scratch-push`(`agent-ci-docker`의 `ci-forge-publish`, `agent-ci/*` ECR push만), NodePool `ci-sandboxes`와 `ci-docker`
+- `demo/7-eks-shared`: Pod Identity `agent-ci-scratch-push`(`agent-ci-docker`의 `ci-forge-publish`, `agent-ci/*` ECR push만), NodePool `ci-sandboxes`·`ci-docker`·`ci-release`,
+  SecretStore 역할 `agent-release-secrets`, 릴리즈 게시용 Pod Identity `agent-forge-release-push`(다음 변경의 `publish` step이 사용)
+- terraform-env-demo `demo/4-role`: External Secrets 역할 `pod-role--external-secrets`가 `agent-release-secrets`를 assume하도록 허용
 - `demo/8-agent-studio`: ECR 저장소 `agent-ci/agent-forge-sandbox`(IMMUTABLE, push 후 3일 지나면 삭제)
 
 순서: terraform-env-opsp를 apply하고, argocd-env-addons의 AppProject·ApplicationSet·`scratch_registry`가 동기화된 뒤에 이 chart의

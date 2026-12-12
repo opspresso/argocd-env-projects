@@ -91,22 +91,41 @@ def brace_free(pattern):
     return pattern.startswith("^") and pattern.endswith("$") and not may_match_brace(sre_parse.parse(pattern))
 
 
-# The Sensors: anchored filters, and Workflows that only reference a template.
+def pipeline(template):
+    return template["spec"]["workflowMetadata"]["labels"]["ci.opspresso.com/pipeline"]
+
+
+# The Sensors: anchored filters, and Workflows that only reference a template. A verify Sensor is named after its
+# repository; the release Sensor <repository>-release starts on a new release tag only.
 sensors = objects("Sensor")
 templates = {(namespace(t), t["metadata"]["name"]): t for t in objects("WorkflowTemplate")}
+RELEASE_TAG = r"^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
 check("each repository has a Sensor", len(sensors) >= 1)
 for sensor in sensors:
     name = sensor["metadata"]["name"]
-    repo = f"^opspresso/{name}$"
+    release = name.endswith("-release")
+    repo = f"^opspresso/{name.removesuffix('-release')}$"
     values = [v for dep in sensor["spec"]["dependencies"] for f in dep["filters"]["data"] if f["type"] == "string"
               for v in f["value"]]
     check(f"{name}: every string filter is an anchored pattern", all(v.startswith("^") and v.endswith("$") for v in values))
     paths = {dep["name"]: {f["path"] for f in dep["filters"]["data"]} for dep in sensor["spec"]["dependencies"]}
     check(f"{name}: each dependency filters the signature header, the event type and the repository",
           all({"headers.X-Hub-Signature-256.0", "body.X-GitHub-Event", "body.repository.full_name"} <= p for p in paths.values()))
-    pull_request = next(d for d in sensor["spec"]["dependencies"] if d["name"] == "pullRequest")
-    check(f"{name}: a pull request runs only from a branch of the repository itself",
-          {"path": "body.pull_request.head.repo.full_name", "type": "string", "value": [repo]} in pull_request["filters"]["data"])
+    check(f"{name}: each dependency accepts its repository only",
+          all({"path": "body.repository.full_name", "type": "string", "value": [repo]} in d["filters"]["data"]
+              for d in sensor["spec"]["dependencies"]))
+    if release:
+        tag = [d["filters"]["data"] for d in sensor["spec"]["dependencies"]]
+        check(f"{name}: release tags only, vMAJOR.MINOR.PATCH from a push",
+              len(tag) == 1 and {"path": "body.ref", "type": "string", "value": [RELEASE_TAG]} in tag[0]
+              and {"path": "body.X-GitHub-Event", "type": "string", "value": ["^push$"]} in tag[0])
+        check(f"{name}: a new tag only, not a moved or deleted one",
+              len(tag) == 1 and {"path": "body.created", "type": "bool", "value": ["true"]} in tag[0]
+              and {"path": "body.deleted", "type": "bool", "value": ["false"]} in tag[0])
+    else:
+        pull_request = next(d for d in sensor["spec"]["dependencies"] if d["name"] == "pullRequest")
+        check(f"{name}: a pull request runs only from a branch of the repository itself",
+              {"path": "body.pull_request.head.repo.full_name", "type": "string", "value": [repo]} in pull_request["filters"]["data"])
     check(f"{name}: each trigger fires on its own dependency",
           sorted(t["template"]["conditions"] for t in sensor["spec"]["triggers"]) == sorted(paths))
     for trigger in sensor["spec"]["triggers"]:
@@ -117,19 +136,21 @@ for sensor in sensors:
         check(f"{label}: the Workflow sets only workflowTemplateRef and arguments",
               sorted(workflow["spec"]) == ["arguments", "workflowTemplateRef"])
         target = (workflow["metadata"].get("namespace", RELEASE), workflow["spec"]["workflowTemplateRef"]["name"])
-        check(f"{label}: the Workflow is created next to its WorkflowTemplate", target in templates)
+        check(f"{label}: the Workflow is created next to its WorkflowTemplate, of its pipeline",
+              target in templates and pipeline(templates[target]) == ("release" if release else "verify"))
         parameters = [p["name"] for p in workflow["spec"]["arguments"]["parameters"]]
-        check(f"{label}: passes repo, sha, ref, event, pr and base only",
-              parameters == ["repo", "sha", "ref", "event", "pr", "base"])
+        expected, shas = (["repo", "ref", "hint"], ("hint",)) if release else (["repo", "sha", "ref", "event", "pr", "base"], ("sha", "base"))
+        check(f"{label}: passes {', '.join(expected)} only", parameters == expected)
         check(f"{label}: payload values go to argument values only",
-              all(re.fullmatch(r"spec\.arguments\.parameters\.\d+\.value", p["dest"]) for p in k8s["parameters"]))
-        # sha and base are commits: their payload fields must pass a full-SHA filter of the trigger's own dependency.
+              all(re.fullmatch(r"spec\.arguments\.parameters\.\d+\.value", p["dest"]) for p in k8s["parameters"])
+              and all(set(p["src"]) == {"dependencyName", "dataKey"} for p in k8s["parameters"]))
+        # Commits and objects: their payload fields must pass a full-SHA filter of the trigger's own dependency.
         dependency = next(d for d in sensor["spec"]["dependencies"] if d["name"] == trigger["template"]["conditions"])
         full_sha = {f["path"] for f in dependency["filters"]["data"] if f["type"] == "string" and f["value"] == ["^[0-9a-f]{40}$"]}
         commits = [p["src"]["dataKey"] for p in k8s["parameters"]
-                   if parameters[int(p["dest"].split(".")[3])] in ("sha", "base")]
-        check(f"{label}: sha and base come from fields filtered as full commit SHAs",
-              len(commits) == 2 and all(c in full_sha for c in commits))
+                   if parameters[int(p["dest"].split(".")[3])] in shas]
+        check(f"{label}: {' and '.join(shas)} {'come' if len(shas) > 1 else 'comes'} from fields filtered as full SHAs",
+              len(commits) == len(shas) and all(c in full_sha for c in commits))
         filters = {}
         for f in dependency["filters"]["data"]:
             filters.setdefault(f["path"], []).append(f)
@@ -146,12 +167,17 @@ sensor_roles = {namespace(r): [(x["apiGroups"], x["resources"], x["verbs"]) for 
 check("the Sensor may only create Workflows, in each Workflow namespace",
       set(sensor_roles) == workflow_namespaces
       and all(rules == [(["argoproj.io"], ["workflows"], ["create"])] for rules in sensor_roles.values()))
+STEP_ACCOUNTS = ("ci-verify", "ci-forge-publish", "ci-forge-kube", "ci-release", "ci-release-gate", "ci-release-build")
 for account in objects("ServiceAccount"):
-    if account["metadata"]["name"] in ("ci-verify", "ci-forge-publish", "ci-forge-kube", "sandbox", "controller"):
+    if account["metadata"]["name"] in STEP_ACCOUNTS + ("sandbox", "controller"):
         check(f"{namespace(account)}/{account['metadata']['name']}: mounts no token by default",
               account.get("automountServiceAccountToken") is False)
-check("ci-verify carries no AWS role", all(not a["metadata"].get("annotations") for a in objects("ServiceAccount")
-                                            if a["metadata"]["name"] == "ci-verify"))
+check("ci-verify and the release accounts carry no AWS role", all(
+    not a["metadata"].get("annotations") for a in objects("ServiceAccount")
+    if a["metadata"]["name"] in ("ci-verify", "ci-release", "ci-release-gate", "ci-release-build")))
+verify_namespaces = {ns for (ns, _), t in templates.items() if pipeline(t) == "verify"}
+release_namespaces = {ns for (ns, _), t in templates.items() if pipeline(t) == "release"}
+check("a namespace holds verify or release Workflows, not both", not verify_namespaces & release_namespaces)
 
 # The webhook route: one host, one path, POST, and no sign-in policy.
 routes = objects("HTTPRoute")
@@ -175,6 +201,10 @@ for ns in sorted(workflow_namespaces - {RELEASE}):
     check(f"{ns}: Pods reach DNS, the API server and public SSH, HTTP and HTTPS only",
           egress_ports(egress) == [("TCP", 22), ("TCP", 53), ("TCP", 80), ("TCP", 443), ("TCP", 443), ("UDP", 53)]
           and len(public) == 1 and "169.254.0.0/16" in public[0]["to"][0]["ipBlock"]["except"])
+    if ns in release_namespaces:
+        check(f"{ns}: no Pod reaches the Pod Identity agent", not objects("NetworkPolicy", ns) or all(
+            p["metadata"]["name"] in ("ci-ingress", "ci-egress") for p in objects("NetworkPolicy", ns)))
+        continue
     publish = one("NetworkPolicy", "ci-publish", ns)["spec"]
     check(f"{ns}: only the publish step reaches the Pod Identity agent",
           publish["podSelector"] == {"matchLabels": {"ci.opspresso.com/step": "publish"}}
@@ -216,7 +246,11 @@ for (_, name), template in templates.items():
     check(f"{name}: no template reads outputs.result, so Argo captures no step output", "outputs.result" not in json.dumps(template))
 
 # The Kubernetes check namespace: who holds what, and the admission policy that bounds the Pods.
-policies = [p for p in objects("ValidatingAdmissionPolicy") if p["metadata"]["name"] != TASK_RESULTS]
+POLICY = "agent-release-pods"
+WORKFLOWS_POLICY = "agent-release-workflows"
+STORES_POLICY = "agent-release-secret-stores"
+policies = [p for p in objects("ValidatingAdmissionPolicy")
+            if p["metadata"]["name"] not in (TASK_RESULTS, POLICY, WORKFLOWS_POLICY, STORES_POLICY)]
 for policy in policies:
     selector = policy["spec"]["matchConstraints"]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
     bindings = [b for b in objects("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == policy["metadata"]["name"]]
@@ -225,7 +259,7 @@ for policy in policies:
     accounts = sorted(a["metadata"]["name"] for a in objects("ServiceAccount", selector))
     check(f"{selector}: holds only the sandbox and controller accounts", accounts == ["controller", "sandbox"])
     bound = sorted((b["roleRef"]["name"], s["namespace"], s["name"]) for b in objects("RoleBinding", selector) for s in b["subjects"])
-    docker = sorted(workflow_namespaces - {RELEASE})
+    docker = sorted(verify_namespaces - {RELEASE})
     check(f"{selector}: Roles go to controller and the check's ci-forge-kube only",
           bound == sorted([("controller", selector, "controller")] + [("ci-forge-check", n, "ci-forge-kube") for n in docker]))
     forbidden = [r for role in objects("Role", selector) for r in role["rules"]
@@ -287,7 +321,7 @@ publishers = {"ci-forge-publish"}
 TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount"
 # The accounts that a Role binds, other than the executor: a step that runs as one of them calls the API.
 api_accounts = {(s.get("namespace", namespace(b)), s["name"]) for b in objects("RoleBinding") for s in b["subjects"]
-                if s["kind"] == "ServiceAccount" and s["name"] != "ci-verify"}
+                if s["kind"] == "ServiceAccount" and b["roleRef"]["name"] != "ci-executor"}
 
 
 # The one token volume: the in-cluster config layout (token of the default audience for one hour, the cluster CA, the
@@ -308,17 +342,29 @@ def projecting(spec):
 def projects_token(spec):
     return bool(projecting(spec))
 
-# The NodePool of the privileged Docker step (terraform-env-opsp 7-eks-shared ci-docker) and its taint: its nodes run
-# nothing else, so the step's way to node root reaches no credential of another step.
-DOCKER_POOL, DOCKER_TAINT = "ci-docker", "opspresso.com/ci-docker"
+# The NodePool of each pipeline's privileged Docker step (terraform-env-opsp 7-eks-shared ci-docker, ci-release) and its
+# taint: their nodes run nothing else, so the step's way to node root reaches no credential of another step. Pull
+# request code runs on ci-docker, so a release image is never built there.
+POOLS = {"verify": ("ci-docker", "opspresso.com/ci-docker"), "release": ("ci-release", "opspresso.com/ci-release")}
+ACCOUNTS = {"verify": "ci-verify", "release": "ci-release"}
+# The accounts without a Role that a step may run as: the default one, and the release build's (admission policy
+# agent-release-pods admits a Pod that may run on NodePool ci-release only as ci-release-build).
+NO_ROLE = {"verify": {"ci-verify"}, "release": {"ci-release", "ci-release-build"}}
+# Every release step but the build keeps off the CI NodePools, so no credential reaches a node where repository code ran.
+OFF_CI_NODES = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [
+    {"key": "karpenter.sh/nodepool", "operator": "NotIn", "values": ["ci-release", "ci-docker", "ci-sandboxes"]}]}]}}}
 for (ns, name), template in templates.items():
     spec = template["spec"]
+    kind = pipeline(template)
     steps = [t for t in spec["templates"] if "container" in t]
-    check(f"{name}: runs as ci-verify with no token by default",
-          spec["serviceAccountName"] == "ci-verify" and spec["automountServiceAccountToken"] is False
-          and spec["executor"] == {"serviceAccountName": "ci-verify"})
+    default = ACCOUNTS[kind]
+    DOCKER_POOL, DOCKER_TAINT = POOLS[kind]
+    check(f"{name}: runs as {default} with no token by default",
+          spec["serviceAccountName"] == default and spec["automountServiceAccountToken"] is False
+          and spec["executor"] == {"serviceAccountName": default})
     for t in steps:
-        account = t.get("serviceAccountName", "ci-verify")
+        account = t.get("serviceAccountName", default)
+        pool = t.get("nodeSelector", {}).get("karpenter.sh/nodepool")
         keys = [c["name"] for c in containers(t) if any(m["name"].startswith("checkout-key") for m in c.get("volumeMounts", []))]
         check(f"{name}/{t['name']}: sets no automountServiceAccountToken, which Argo never writes as true",
               "automountServiceAccountToken" not in t)
@@ -334,39 +380,240 @@ for (ns, name), template in templates.items():
         if account in publishers:
             check(f"{name}/{t['name']}: the AWS identity runs no repository checkout and mounts no deploy key", not keys)
         elif (ns, account) not in api_accounts:
-            check(f"{name}/{t['name']}: runs as ci-verify", account == "ci-verify")
+            check(f"{name}/{t['name']}: runs as {' or '.join(sorted(NO_ROLE[kind]))}", account in NO_ROLE[kind])
+        if kind == "release":
+            volumes = {v["name"]: v for v in spec.get("volumes", []) + t.get("volumes", [])}
+            claims = {c["metadata"]["name"] for c in spec.get("volumeClaimTemplates", [])}
+            mounted = [volumes.get(m["name"], {"claim": m["name"]} if m["name"] in claims else {"unknown": m["name"]})
+                       for c in containers(t) for m in c.get("volumeMounts", [])]
+            secret_env = [e for c in containers(t) for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})] + [
+                f for c in containers(t) for f in c.get("envFrom", []) if "secretRef" in f]
+            check(f"{name}/{t['name']}: no container reads a Secret through env", not secret_env)
+            if t.get("tolerations") or pool:
+                check(f"{name}/{t['name']}: the build runs on NodePool ci-release as ci-release-build, with emptyDir and claim volumes only",
+                      t["name"] == "build" and account == "ci-release-build" and pool == "ci-release" and not t.get("affinity")
+                      and t["tolerations"] == [{"key": "opspresso.com/ci-release", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
+                      and all("emptyDir" in v or "claim" in v for v in mounted + [volumes[x["name"]] for x in t.get("volumes", [])]))
+            else:
+                check(f"{name}/{t['name']}: keeps off the CI NodePools by required node affinity", t.get("affinity") == OFF_CI_NODES)
         check(f"{name}/{t['name']}: only checkout init containers mount a deploy key",
               all(k.startswith("checkout") for k in keys)
               and all(c["name"] in [i["name"] for i in t.get("initContainers", [])] for c in containers(t) if c["name"] in keys))
         privileged = [c["name"] for c in containers(t) if c.get("securityContext", {}).get("privileged")]
         tolerated = [x["key"] for x in t.get("tolerations", [])]
-        pool = t.get("nodeSelector", {}).get("karpenter.sh/nodepool")
         check(f"{name}/{t['name']}: privileged only as the dind sidecar, on NodePool {DOCKER_POOL} of a Docker namespace",
               not privileged or (privileged == ["dind"] and [s["name"] for s in t.get("sidecars", [])] == ["dind"]
                                  and ns != RELEASE and pool == DOCKER_POOL and tolerated == [DOCKER_TAINT]))
-        check(f"{name}/{t['name']}: only a privileged step runs on NodePool {DOCKER_POOL}",
-              bool(privileged) or (pool != DOCKER_POOL and DOCKER_TAINT not in tolerated))
+        check(f"{name}/{t['name']}: only a privileged step runs on a Docker NodePool",
+              bool(privileged) or all(pool != p and taint not in tolerated for p, taint in POOLS.values()))
     check(f"{name}: no Workflow-level volume projects a ServiceAccount token", not projects_token(spec))
-    check(f"{name}: verify Pods carry the NetworkPolicy label", spec["podMetadata"]["labels"] == {"ci.opspresso.com/role": "verify"})
+    check(f"{name}: {kind} Pods carry the label of their role", spec["podMetadata"]["labels"] == {"ci.opspresso.com/role": kind})
     if any(projects_token(t) for t in spec["templates"]):
         check(f"{name}: a step with a ServiceAccount token has its Pod deleted when it ends, failed or not",
               spec.get("podGC") == {"strategy": "OnPodCompletion"})
     if spec.get("volumeClaimTemplates"):
         check(f"{name}: deletes its claims when the Workflow ends, failed or not",
               spec.get("volumeClaimGC") == {"strategy": "OnWorkflowCompletion"})
-    check(f"{name}: kept 7 days after success and 14 days after failure",
-          spec["ttlStrategy"] == {"secondsAfterSuccess": 604800, "secondsAfterFailure": 1209600})
     metadata = spec["workflowMetadata"]
-    check(f"{name}: labels repo, sha and pipeline",
-          metadata["labels"]["ci.opspresso.com/pipeline"] == "verify" and "ci.opspresso.com/repo" in metadata["labels"]
-          and metadata["labelsFrom"] == {"ci.opspresso.com/sha": {"expression": "workflow.parameters.sha"}})
     users = sorted({t.get("serviceAccountName") for t in spec["templates"] if t.get("serviceAccountName")})
-    check(f"{name}: the publish identity serves one template only",
-          sum(t.get("serviceAccountName") in publishers for t in spec["templates"]) <= 1 and set(users) <= {"ci-forge-publish", "ci-forge-kube"})
+    if kind == "verify":
+        check(f"{name}: kept 7 days after success and 14 days after failure",
+              spec["ttlStrategy"] == {"secondsAfterSuccess": 604800, "secondsAfterFailure": 1209600})
+        check(f"{name}: labels repo, sha and pipeline",
+              "ci.opspresso.com/repo" in metadata["labels"]
+              and metadata["labelsFrom"] == {"ci.opspresso.com/sha": {"expression": "workflow.parameters.sha"}})
+        check(f"{name}: the publish identity serves one template only",
+              sum(t.get("serviceAccountName") in publishers for t in spec["templates"]) <= 1 and set(users) <= {"ci-forge-publish", "ci-forge-kube"})
+    else:
+        check(f"{name}: kept 30 days, the record of its tag",
+              spec["ttlStrategy"] == {"secondsAfterSuccess": 2592000, "secondsAfterFailure": 2592000})
+        check(f"{name}: labels repo and pipeline, from the template only",
+              sorted(metadata["labels"]) == ["ci.opspresso.com/pipeline", "ci.opspresso.com/repo"] and not metadata.get("labelsFrom"))
+        check(f"{name}: one release at a time", spec.get("synchronization") == {"mutexes": [{"name": name}]})
+        check(f"{name}: the gate runs as ci-release-gate and the build as ci-release-build",
+              {t["name"]: t.get("serviceAccountName") for t in spec["templates"] if t.get("serviceAccountName")}
+              == {"gate": "ci-release-gate", "build": "ci-release-build"})
+        # The build Pod can reach the executor token, which may write any task result here: no step reads a step output,
+        # and no template declares one.
+        check(f"{name}: no step reads or declares a step output",
+              "{{tasks." not in json.dumps(spec)
+              and not any(t.get("outputs") for t in spec["templates"]))
     scripts = [s for t in steps for c in containers(t) for s in c.get("command", []) + c.get("args", [])]
     check(f"{name}: parameters reach the steps as env only, never in a script", not any("{{" in s for s in scripts))
     check(f"{name}: every container declares requests and a memory limit",
           all(c["resources"]["requests"].get("cpu") and c["resources"]["requests"].get("memory")
               and c["resources"]["limits"].get("memory") for t in steps for c in containers(t)))
+
+# The release namespace: its own SecretStore, which only it names, and Roles that read the verify evidence only.
+stores = objects("SecretStore")
+check("a SecretStore exists only in the release namespace",
+      sorted(namespace(s) for s in stores) == sorted(release_namespaces))
+for store in stores:
+    aws = store["spec"]["provider"]["aws"]
+    check(f"{namespace(store)}/{store['metadata']['name']}: assumes role agent-release-secrets with the controller's identity",
+          aws.get("service") == "SecretsManager" and str(aws.get("role", "")).endswith(":role/agent-release-secrets")
+          and "auth" not in aws)
+for es in objects("ExternalSecret"):
+    ref = es["spec"]["secretStoreRef"]
+    keys = [d["remoteRef"]["key"] for d in es["spec"].get("data", [])]
+    label = f"{namespace(es)}/{es['metadata']['name']}"
+    if namespace(es) in release_namespaces:
+        check(f"{label}: reads /agent-release/ through the namespace's SecretStore",
+              ref == {"kind": "SecretStore", "name": "agent-release"} and keys and all(k.startswith("/agent-release/") for k in keys))
+    else:
+        check(f"{label}: reads through ClusterSecretStore secrets-manager, never /agent-release/",
+              ref == {"kind": "ClusterSecretStore", "name": "secrets-manager"} and not any(k.startswith("/agent-release/") for k in keys))
+for ns in sorted(release_namespaces):
+    check(f"{ns}: holds only the release accounts",
+          sorted(a["metadata"]["name"] for a in objects("ServiceAccount", ns)) == ["ci-release", "ci-release-build", "ci-release-gate"])
+    # The Secrets here reach a Pod only through the volumes that policy agent-release-pods admits, never through the API.
+    check(f"{ns}: no Role reads Secrets, and no RoleBinding grants a ClusterRole",
+          not any(set(x["resources"]) & {"secrets", "*"} for r in objects("Role", ns) for x in r["rules"])
+          and all(b["roleRef"]["kind"] == "Role" for b in objects("RoleBinding", ns)))
+check("no RoleBinding names ci-release-build", not any(
+    s["name"] == "ci-release-build" for b in objects("RoleBinding") for s in b["subjects"]))
+# The admission policy that keeps credentials off the build node.
+pods_policy = [p for p in objects("ValidatingAdmissionPolicy") if p["metadata"]["name"] == POLICY]
+check("an admission policy covers the Pods of the release namespace", len(pods_policy) == len(release_namespaces) <= 1 and all(
+    p["spec"]["matchConstraints"]["namespaceSelector"] == {"matchLabels": {"kubernetes.io/metadata.name": ns}}
+    for p, ns in zip(pods_policy, sorted(release_namespaces))))
+if pods_policy:
+    policy = pods_policy[0]
+    bindings = [b for b in objects("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == POLICY]
+    check(f"{POLICY}: denies, and fails closed",
+          policy["spec"]["failurePolicy"] == "Fail" and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]]
+          and not any(b["spec"].get("matchResources") for b in bindings))
+    check(f"{POLICY}: covers every create and update of a Pod and its ephemeral containers",
+          [(r["apiGroups"], r["resources"], r["operations"]) for r in policy["spec"]["matchConstraints"]["resourceRules"]]
+          == [([""], ["pods", "pods/ephemeralcontainers"], ["CREATE", "UPDATE"])])
+
+    def flat(x):
+        return " ".join(x.split())
+
+    variables = {v["name"]: flat(v["expression"]) for v in policy["spec"]["variables"]}
+    check(f"{POLICY}: a Pod that tolerates a CI taint (ci-release, ci-docker, ci-sandboxes) or every taint, or selects ci-release, "
+          "may run on a CI node",
+          variables.get("mayRunOnCiNodes") == flat("""
+            (has(object.spec.tolerations) && object.spec.tolerations.exists(t, has(t.key)
+            ? t.key in ['opspresso.com/ci-release', 'opspresso.com/ci-docker', 'agent-forge/workspace']
+            : (has(t.operator) && t.operator == 'Exists')))
+            || (has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
+            && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release')"""))
+    check(f"{POLICY}: every required node affinity term excludes ci-release, ci-docker and ci-sandboxes",
+          variables.get("offCiNodes", "").endswith(flat("""nodeSelectorTerms.all(term,
+            has(term.matchExpressions) && term.matchExpressions.exists(e, e.key == 'karpenter.sh/nodepool' && e.operator == 'NotIn'
+            && has(e.values) && ['ci-release', 'ci-docker', 'ci-sandboxes'].all(p, p in e.values)))""")))
+    check(f"{POLICY}: a credential-free Pod runs as ci-release-build with emptyDir, claim and image volumes and the executor token, "
+          "and no image pull Secret",
+          variables.get("executorToken") == "'ci-release.service-account-token'" and variables.get("credentialFree") == flat("""
+            has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release-build'
+            && has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken
+            && (!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || has(v.persistentVolumeClaim)
+            || has(v.image) || (v.name == 'exec-sa-token' && has(v.secret) && v.secret.secretName == variables.executorToken)))
+            && (!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)"""))
+    check(f"{POLICY}: a Pod on ci-release selects it, and host access is privileged containers or the host network, PID or IPC",
+          variables.get("onRelease") == flat("""
+            has(object.spec.nodeSelector) && 'karpenter.sh/nodepool' in object.spec.nodeSelector
+            && object.spec.nodeSelector['karpenter.sh/nodepool'] == 'ci-release'""")
+          and variables.get("hostAccess") == flat("""
+            (has(object.spec.hostNetwork) && object.spec.hostNetwork) || (has(object.spec.hostPID) && object.spec.hostPID)
+            || (has(object.spec.hostIPC) && object.spec.hostIPC)
+            || object.spec.containers.exists(c, has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged)
+            || (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext)
+            && has(c.securityContext.privileged) && c.securityContext.privileged))"""))
+    secrets = [es["spec"]["target"]["name"] for es in objects("ExternalSecret") if namespace(es) in release_namespaces]
+    check(f"{POLICY}: each Secret of the namespace goes to the ServiceAccounts that need it, and none to the build",
+          variables.get("secretReaders", "").startswith("{") and all(f"'{x}'" in variables["secretReaders"] for x in secrets)
+          and "ci-release-build" not in variables["secretReaders"])
+    validations = [flat(v["expression"]) for v in policy["spec"]["validations"]]
+    check(f"{POLICY}: refuses a credential on ci-release, a credential Pod without the affinity, a Secret for another account, "
+          "Secrets in projected volumes and env, placement by name and ephemeral containers", len(validations) == 10
+          and validations[:5] == ["!variables.mayRunOnCiNodes || variables.credentialFree", "variables.credentialFree || variables.offCiNodes",
+                                  "!variables.credentialFree || variables.onRelease", "!variables.hostAccess || variables.credentialFree",
+                                  "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"]
+          and validations[8:] == ["request.operation != 'CREATE' || !has(object.spec.nodeName)",
+                                  "!has(request.subResource) || request.subResource != 'ephemeralcontainers'"]
+          and "variables.secretReaders[v.secret.secretName]" in validations[5] and "!has(x.secret)" in validations[6]
+          and "secretKeyRef" in validations[7] and "secretRef" in validations[7])
+
+
+def one_policy(name):
+    found = [p for p in objects("ValidatingAdmissionPolicy") if p["metadata"]["name"] == name]
+    bindings = [b for b in objects("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == name]
+    return (found[0] if found else None), bindings
+
+
+# A release Workflow runs its template with arguments only: no entrypoint skips the gate.
+workflows_policy, bindings = one_policy(WORKFLOWS_POLICY)
+check(f"{WORKFLOWS_POLICY}: exists with the release, denies and fails closed",
+      (workflows_policy is not None) == bool(release_namespaces) and (workflows_policy is None or (
+          workflows_policy["spec"]["failurePolicy"] == "Fail" and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]]
+          and not any(b["spec"].get("matchResources") for b in bindings))))
+if workflows_policy:
+    spec = workflows_policy["spec"]
+    flat = lambda x: " ".join(x.split())
+    check(f"{WORKFLOWS_POLICY}: covers every create and update of a Workflow in the release namespace",
+          spec["matchConstraints"] == {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": sorted(release_namespaces)[0]}},
+                                       "resourceRules": [{"apiGroups": ["argoproj.io"], "apiVersions": ["*"], "resources": ["workflows"],
+                                                          "operations": ["CREATE", "UPDATE"]}]}
+          and not spec.get("matchConditions"))
+    variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
+    validations = [flat(v["expression"]) for v in spec["validations"]]
+    check(f"{WORKFLOWS_POLICY}: a Workflow sets workflowTemplateRef by name and parameter arguments without a double brace; "
+          "an update keeps both and may only stop or suspend",
+          variables == {"spec": "has(object.spec) ? object.spec : {}", "fields": "request.operation == 'CREATE' ? "
+                        "['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']"}
+          and validations == ["variables.spec.all(k, k in variables.fields)",
+                              "has(variables.spec.workflowTemplateRef) && variables.spec.workflowTemplateRef.all(k, k == 'name')",
+                              "!has(variables.spec.arguments) || variables.spec.arguments.all(k, k == 'parameters')",
+                              flat("""!has(variables.spec.arguments) || !has(variables.spec.arguments.parameters)
+                                || variables.spec.arguments.parameters.all(p, p.all(k, k in ['name', 'value', 'default'])
+                                && (!has(p.value) || (!p.value.contains('{{') && !p.value.contains('}}')))
+                                && (!has(p.default) || (!p.default.contains('{{') && !p.default.contains('}}'))))"""),
+                              flat("""request.operation == 'CREATE' || (variables.spec.workflowTemplateRef == oldObject.spec.workflowTemplateRef
+                                && (has(variables.spec.arguments) ? has(oldObject.spec.arguments) && variables.spec.arguments == oldObject.spec.arguments
+                                : !has(oldObject.spec.arguments)))""")])
+# Role agent-release-secrets only in a SecretStore of the release namespace.
+stores_policy, bindings = one_policy(STORES_POLICY)
+check(f"{STORES_POLICY}: exists whatever the release mode, denies and fails closed",
+      stores_policy is not None and stores_policy["spec"]["failurePolicy"] == "Fail"
+      and [b["spec"]["validationActions"] for b in bindings] == [["Deny"]] and not any(b["spec"].get("matchResources") for b in bindings))
+if stores_policy:
+    spec = stores_policy["spec"]
+    flat = lambda x: " ".join(x.split())
+    check(f"{STORES_POLICY}: covers every store and generator in every namespace",
+          spec["matchConstraints"] == {"resourceRules": [
+              {"apiGroups": ["external-secrets.io"], "apiVersions": ["*"], "resources": ["secretstores", "clustersecretstores"],
+               "operations": ["CREATE", "UPDATE"]},
+              {"apiGroups": ["generators.external-secrets.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE", "UPDATE"]}]}
+          and not spec.get("matchConditions"))
+    variables = {v["name"]: flat(v["expression"]) for v in spec["variables"]}
+    check(f"{STORES_POLICY}: reads a store or generator without a spec, and finds the role in every AWS role field of "
+          "External Secrets 2.15 (store role and additional roles, generator role, ClusterGenerator role): any role string "
+          "that contains the name",
+          variables.get("spec") == "has(object.spec) ? object.spec : {}"
+          and variables.get("aws") == flat("""has(variables.spec.provider) && has(variables.spec.provider.aws)
+            ? variables.spec.provider.aws : {}""")
+          and variables.get("generator") == "has(variables.spec.generator) ? variables.spec.generator : {}"
+          and variables.get("roles") == flat("""(has(variables.aws.role) ? [variables.aws.role] : [])
+            + (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : [])
+            + (has(variables.spec.role) && type(variables.spec.role) == string ? [variables.spec.role] : [])
+            + (has(variables.generator.ecrAuthorizationTokenSpec) && has(variables.generator.ecrAuthorizationTokenSpec.role)
+            ? [variables.generator.ecrAuthorizationTokenSpec.role] : [])
+            + (has(variables.generator.stsSessionTokenSpec) && has(variables.generator.stsSessionTokenSpec.role)
+            ? [variables.generator.stsSessionTokenSpec.role] : [])""")
+          and variables.get("releaseRole") == "variables.roles.exists(r, r.lowerAscii().contains('agent-release-secrets'))")
+    check(f"{STORES_POLICY}: admits the role only in a SecretStore of the release namespace",
+          [flat(v["expression"]) for v in spec["validations"]] == [flat("""!variables.releaseRole || (request.kind.group == 'external-secrets.io'
+            && request.kind.kind == 'SecretStore' && request.namespace == 'agent-release')""")])
+check("no ServiceAccount or template of the release namespace has an image pull Secret", not any(
+    a.get("imagePullSecrets") for a in objects("ServiceAccount") if namespace(a) in release_namespaces) and not any(
+    "imagePullSecrets" in json.dumps(t) for (ns, _), t in templates.items() if ns in release_namespaces))
+gate_roles = [r for r in objects("Role") if r["metadata"]["name"] == "ci-release-gate"]
+check("the release gate only reads the Workflows of the verify namespaces",
+      sorted(namespace(r) for r in gate_roles) == sorted(verify_namespaces - {RELEASE}) if release_namespaces else not gate_roles)
+check("the release gate's Role reads Workflows only", all(
+    [(x["apiGroups"], x["resources"], x["verbs"]) for x in r["rules"]] == [(["argoproj.io"], ["workflows"], ["get", "list", "watch"])]
+    for r in gate_roles))
 
 sys.exit(1 if failures else 0)

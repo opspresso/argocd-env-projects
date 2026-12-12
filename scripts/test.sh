@@ -612,7 +612,9 @@ fails "a manifest that is not YAML is refused" "" check <<<"kind: [unclosed"
 
 # charts/ci: the GitHub webhook, Sensors and verify WorkflowTemplates of agent* repository CI.
 ci_set=(--namespace agent-ci --set hooks.host=ci-hooks.example.dev --set 'apiServer.cidrs={172.20.0.1/32}'
-  --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci)
+  --set scratchRegistry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
+  --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-forge
+  --set release.secretsRoleArn=arn:aws:iam::123456789012:role/agent-release-secrets)
 ci=$(helm template ci charts/ci "${ci_set[@]}")
 fails "the CI webhook host is required" "hooks.host is required" \
   helm template ci charts/ci "${ci_set[@]}" --set hooks.host=
@@ -623,6 +625,26 @@ fails "a Docker repository needs the scratch registry" "scratchRegistry is requi
 fails "a repository without a verify WorkflowTemplate is refused" "files/other-verify.yaml is missing" \
   helm template ci charts/ci "${ci_set[@]}" \
   --set 'repositories[0].owner=opspresso' --set 'repositories[0].name=other' --set 'repositories[0].checkoutKeyKey=/k8s/x'
+fails "the release needs its secrets role" "release.secretsRoleArn is required" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=
+fails "the release secrets role is the one the store policy pins" "must name role agent-release-secrets" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.secretsRoleArn=arn:aws:iam::123456789012:role/other
+fails "the release publishes to the ECR repository agent-forge only" "release.registry must be" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.registry=123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/agent-ci
+fails "the release has no publish mode yet" "release.mode must be off or dry" \
+  helm template ci charts/ci "${ci_set[@]}" --set release.mode=publish
+# $1 without policy agent-release-secret-stores, which renders whatever the release mode.
+without_store_pin() { python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d["metadata"]["name"] != "agent-release-secret-stores"]
+print(yaml.safe_dump_all(docs))' <<<"$1"; }
+no_registry=$(helm template ci charts/ci "${ci_set[@]}" --set release.registry=)
+mode_off=$(helm template ci charts/ci "${ci_set[@]}" --set release.mode=off)
+refuse "nothing of the release renders before argocd-env-addons passes its registry" 'agent-release' "$(without_store_pin "$no_registry")"
+refuse "nothing of the release renders in mode off" 'agent-release' "$(without_store_pin "$mode_off")"
+expect "the SecretStore pin renders before the registry, since the role outlives the release" \
+  '^  name: agent-release-secret-stores$' "$no_registry"
+expect "the SecretStore pin renders in mode off" '^  name: agent-release-secret-stores$' "$mode_off"
 refuse "Helm leaves no template of its own in charts/ci" '\{\{ *\.' "$ci"
 expect "the webhook is served on its host" '"ci-hooks.example.dev"' "$ci"
 expect "the webhook secret comes from Secrets Manager" 'key: "/k8s/common/agent-ci-github-webhook-secret"' "$ci"
@@ -693,6 +715,140 @@ contract_refuses "a Workflow-level ServiceAccount token" "no Workflow-level volu
   "$(change_steps 't["name"] == "checks"' 'd["spec"]["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}); t["container"]["volumeMounts"].append('"$token_mount"')')"
 contract_refuses "a second, longer ci-forge-kube token in the checkout container" "token reaches each container but checkout" \
   "$(change_steps "$kube" 't["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}); [c.setdefault("volumeMounts", []).append('"$token_mount"') for c in steps if c.get("name", "").startswith("checkout")]')"
+contract_refuses "a release Sensor that starts on a moved tag" "a new tag only" "$(grep -v 'path: body.created' <<<"$ci")"
+contract_refuses "a release Sensor for any tag" "release tags only" \
+  "$(sed '/path: body.ref, .*refs\/tags/s|value: \[.*\]|value: ["^refs/tags/[a-z0-9.]+$"]|' <<<"$ci")"
+contract_refuses "the release build on the pull request NodePool" "on NodePool ci-release" \
+  "$(sed 's|karpenter.sh/nodepool: ci-release|karpenter.sh/nodepool: ci-docker|' <<<"$ci")"
+contract_refuses "a ServiceAccount token in the release build" "build: mounts no ServiceAccount token" \
+  "$(change_steps 't["name"] == "build"' 't["volumes"].append({"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}})')"
+contract_refuses "a release secret through the ClusterSecretStore" "through the namespace's SecretStore" \
+  "$(sed '/name: release-checkout-agent-forge$/,/name: agent-release$/{s/kind: SecretStore/kind: ClusterSecretStore/;s/name: agent-release$/name: secrets-manager/;}' <<<"$ci")"
+contract_refuses "the release SecretStore in a namespace that runs pull request code" "SecretStore exists only in the release namespace" \
+  "$(sed '/^kind: SecretStore$/,/^spec:/s/namespace: agent-release/namespace: agent-ci-docker/' <<<"$ci")"
+contract_refuses "a release gate that may create Workflows" "reads Workflows only" \
+  "$(sed '/name: ci-release-gate$/,/verbs:/s/verbs: \[get, list, watch\]/verbs: [get, list, watch, create]/' <<<"$ci")"
+contract_refuses "a task result policy without the release namespace" "covers every Workflow namespace" \
+  "$(sed '/^            - agent-release$/d' <<<"$ci")"
+contract_refuses "releases that run at the same time" "one release at a time" \
+  "$(sed '/^  name: agent-forge-release$/,/^  podGC:/{/^  synchronization:$/,/- name: agent-forge-release$/d;}' <<<"$ci")"
+contract_refuses "a release hint without its full-SHA filter" "hint comes from fields filtered as full SHAs" \
+  "$(grep -v 'path: body.after, type: string' <<<"$ci")"
+contract_refuses "the release build as the gate's account" "the build as ci-release-build" \
+  "$(change_steps 't["name"] == "build"' 't["serviceAccountName"] = "ci-release-gate"')"
+contract_refuses "a release step that reads another step output" "no step reads or declares a step output" \
+  "$(change_steps 't["name"] == "build"' 't["container"]["env"].append({"name": "X", "value": "{{tasks.gate.outputs.parameters.version}}"})')"
+contract_refuses "the deploy key in the release build" "with emptyDir and claim volumes only" \
+  "$(change_steps 't["name"] == "build"' 't["container"]["volumeMounts"].append({"name": "checkout-key", "mountPath": "/k"})')"
+contract_refuses "a Secret in the env of a release step" "no container reads a Secret through env" \
+  "$(change_steps 't["name"] == "gate"' 't["container"]["env"].append({"name": "K", "valueFrom": {"secretKeyRef": {"name": "release-checkout-agent-forge", "key": "key"}}})')"
+contract_refuses "a release gate that may run on a CI node" "keeps off the CI NodePools" \
+  "$(change_steps 't["name"] == "gate"' 't.pop("affinity")')"
+contract_refuses "a RoleBinding for the release build" "no RoleBinding names ci-release-build" \
+  "$(sed '/^  name: ci-executor$/,/^---/s/    name: ci-release$/    name: ci-release-build/' <<<"$ci")"
+contract_refuses "a Role that reads release Secrets" "no Role reads Secrets" \
+  "$(sed '/^  name: ci-executor$/,/^---/s/resources: \[workflowtaskresults\]/resources: [workflowtaskresults, secrets]/' <<<"$ci")"
+contract_refuses "a release Pod policy that only warns" "agent-release-pods: denies, and fails closed" \
+  "$(sed '/^  policyName: agent-release-pods$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
+contract_refuses "a release Pod policy that ignores a toleration of every taint" "or every taint, or selects ci-release" \
+  "$(sed "s/: (has(t.operator) \&\& t.operator == 'Exists')))/: false))/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits credentials on ci-sandboxes nodes" "excludes ci-release, ci-docker and ci-sandboxes" \
+  "$(sed "s/\['ci-release', 'ci-docker', 'ci-sandboxes'\].all(p, p in e.values)/['ci-release', 'ci-docker'].all(p, p in e.values)/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits ephemeral containers" "ephemeral containers" \
+  "$(sed "/ephemeralcontainers'\"$/d" <<<"$ci")"
+contract_refuses "a release Pod policy that lets a credential-free Pod off ci-release" "placement by name and ephemeral containers" \
+  "$(sed '/- expression: "!variables.credentialFree || variables.onRelease"/,+1d' <<<"$ci")"
+contract_refuses "a release Pod policy that admits image pull Secrets on a CI node" "and no image pull Secret" \
+  "$(sed 's/&& (!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)//' <<<"$ci")"
+contract_refuses "a release Pod policy that ignores the ci-docker taint" "tolerates a CI taint" \
+  "$(sed "s/\['opspresso.com\/ci-release', 'opspresso.com\/ci-docker', 'agent-forge\/workspace'\]/['opspresso.com\/ci-release']/" <<<"$ci")"
+contract_refuses "a release Pod policy that admits privileged Pods with a credential" "placement by name and ephemeral containers" \
+  "$(sed '/- expression: "!variables.hostAccess || variables.credentialFree"/,+1d' <<<"$ci")"
+contract_refuses "a release Pod policy that admits host paths" "placement by name and ephemeral containers" \
+  "$(sed '/- expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"/,+1d' <<<"$ci")"
+contract_refuses "an image pull Secret on the build account" "has an image pull Secret" \
+  "$(python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d["kind"] == "ServiceAccount" and d["metadata"]["name"] == "ci-release-build":
+        d["imagePullSecrets"] = [{"name": "release-checkout-agent-forge"}]
+print(yaml.safe_dump_all(docs, sort_keys=False))' <<<"$ci")"
+contract_refuses "a release Workflow policy that admits an entrypoint" "a Workflow sets workflowTemplateRef by name" \
+  "$(sed "s/request.operation == 'CREATE' ? \['workflowTemplateRef', 'arguments'\]/request.operation == 'CREATE' ? ['workflowTemplateRef', 'arguments', 'entrypoint']/" <<<"$ci")"
+contract_refuses "a release Workflow policy that only warns" "agent-release-workflows: exists with the release, denies" \
+  "$(sed '/^  policyName: agent-release-workflows$/,/^---/s/validationActions: \[Deny\]/validationActions: [Warn]/' <<<"$ci")"
+contract_refuses "a SecretStore policy that misses additional roles" "finds the role in every AWS role field" \
+  "$(sed 's/+ (has(variables.aws.additionalRoles) ? variables.aws.additionalRoles : \[\])//' <<<"$ci")"
+contract_refuses "a SecretStore policy that misses the ClusterGenerator role" "finds the role in every AWS role field" \
+  "$(sed '/stsSessionTokenSpec.role)$/,+1d' <<<"$ci")"
+contract_refuses "a SecretStore policy that misses a role with whitespace around it" "finds the role in every AWS role field" \
+  "$(sed "s/r.lowerAscii().contains('agent-release-secrets')/r.lowerAscii().matches('^arn:[a-z-]+:iam::[0-9]{12}:role\/(.*\/)?agent-release-secrets\$')/" <<<"$ci")"
+contract_refuses "a release Workflow policy that admits braces in arguments" "parameter arguments without a double brace" \
+  "$(sed "s/\&\& (!has(p.value) || (!p.value.contains('{{') \&\& !p.value.contains('}}')))//" <<<"$ci")"
+contract_refuses "a release Workflow policy that admits artifact arguments" "parameter arguments without a double brace" \
+  "$(sed "s/variables.spec.arguments.all(k, k == 'parameters')/true/" <<<"$ci")"
+contract_refuses "a SecretStore policy that admits a ClusterSecretStore" "admits the role only in a SecretStore" \
+  "$(sed "s/&& request.kind.kind == 'SecretStore'//" <<<"$ci")"
+
+# The gate of agent-forge-release on a local repository: kubectl prints $WORKFLOWS, the live verify Workflows of
+# tests/ci/verify-workflows.json with their commit labels set per case. Pod paths move into a temporary directory.
+gate_dir=$(mktemp -d)
+mkdir -p "$gate_dir/bin" "$gate_dir/origin"
+printf '#!/bin/sh\ncat "$WORKFLOWS"\n' > "$gate_dir/bin/kubectl"
+chmod +x "$gate_dir/bin/kubectl"
+gate_script=$(yq '.spec.templates[] | select(.name == "gate") | .container.args[0]' charts/ci/files/agent-forge-release.yaml)
+gate_passed=$(yq '.spec.templates[] | select(.name == "gate") | .container.env[] | select(.name == "PASSED") | .value' charts/ci/files/agent-forge-release.yaml)
+(
+  cd "$gate_dir/origin" && git init -q -b main && git config user.email t@example.invalid && git config user.name t
+  printf '{"version": "1.2.3"}\n' > package.json && git add package.json && git commit -qm release
+  git tag -a v1.2.3 -m v1.2.3 && git tag v9.9.9
+  # A pull request head with the tree of the release commit, and a commit off main.
+  git update-ref refs/pull/1/head "$(git commit-tree -p HEAD -m head "$(git rev-parse 'HEAD^{tree}')")"
+  git checkout -q -b side && git commit -q --allow-empty -m side && git tag v1.2.4-side && git checkout -q main
+)
+release_commit=$(git -C "$gate_dir/origin" rev-parse main)
+same_tree=$(git -C "$gate_dir/origin" rev-parse refs/pull/1/head)
+# gate <tag> <workflows: "label-sha fixture-name [phase]" ...>: runs the gate, prints the commit it handed to the build
+# when the handoff source holds that commit's package.json. GATE_HINT
+# replaces the object that the push event reported.
+gate() {
+  local tag=$1 run="$gate_dir/run" spec; shift
+  rm -rf "$run"; mkdir -p "$run/work" "$run/tmp" "$run/handoff"
+  git clone -q --no-checkout "$gate_dir/origin" "$run/work/src"
+  git -C "$run/work/src" update-ref refs/remotes/origin/main "$release_commit"
+  git -C "$run/work/src" fetch -q origin refs/pull/1/head
+  printf '%s\n' "$same_tree" > "$run/work/candidates"
+  echo '[]' > "$run/items.json"
+  for spec in "$@"; do
+    set -- $spec
+    jq --arg sha "$1" --arg name "$2" --arg phase "${3:-}" --slurpfile items "$run/items.json" \
+      '$items[0] + [.items[] | select(.metadata.name == $name) | .metadata.labels["ci.opspresso.com/sha"] = $sha
+        | if $phase == "" then . else .status.phase = $phase end]' tests/ci/verify-workflows.json > "$run/next.json"
+    mv "$run/next.json" "$run/items.json"
+  done
+  jq '{items: .}' "$run/items.json" > "$run/workflows.json"
+  # A placeholder first: $run itself may be under /tmp.
+  sed -e 's|/work/|@run@/work/|g; s|/tmp/|@run@/tmp/|g; s|/handoff/|@run@/handoff/|g' -e "s|@run@|$run|g" <<<"$gate_script" > "$run/gate.sh"
+  (cd "$run" && PATH="$gate_dir/bin:$PATH" WORKFLOWS="$run/workflows.json" PASSED=$gate_passed REF="refs/tags/$tag" \
+    HINT=${GATE_HINT:-$(git -C "$gate_dir/origin" rev-parse "refs/tags/$tag")} WAIT_SECONDS=1 POLL_SECONDS=1 VERIFY_NAMESPACE=x VERIFY_SELECTOR=x \
+    bash -euo pipefail gate.sh > log 2>&1) && [ "$(tar -xOf "$run/handoff/source.tar" package.json)" = '{"version": "1.2.3"}' ] \
+    && cat "$run/handoff/commit"
+}
+gate_expect() { local name=$1 want=$2; shift 2; if [ "$(gate "$@")" = "$want" ]; then pass "$name"; else fail "$name ($(cat "$gate_dir/run/log"))"; fi; }
+gate_refuses() { local name=$1 why=$2; shift 2; if gate "$@" > /dev/null || ! grep -q -- "$why" "$gate_dir/run/log"; then
+  fail "the gate refuses $name ($(cat "$gate_dir/run/log"))"; else pass "the gate refuses $name"; fi; }
+gate_expect "the gate accepts a passing verify Workflow of the tagged commit" "$release_commit" v1.2.3 "$release_commit agent-forge-verify-xpx6j"
+gate_expect "the gate accepts a passing verify Workflow of a commit with the same tree" "$release_commit" v1.2.3 "$same_tree agent-forge-verify-xpx6j"
+gate_refuses "a verify Workflow that skipped steps" "ended without passing" v1.2.3 "$release_commit agent-forge-verify-4thts"
+gate_refuses "a failed verify Workflow" "ended without passing" v1.2.3 "$release_commit agent-forge-verify-2rfkg"
+gate_refuses "a verify Workflow that is still running at the deadline" "within 1 seconds" v1.2.3 \
+  "$release_commit agent-forge-verify-xpx6j Running"
+gate_refuses "a tag whose version is not package.json's" "does not match v9.9.9" v9.9.9 "$release_commit agent-forge-verify-xpx6j"
+gate_refuses "a tag off main" "is not on main" v1.2.4-side "$release_commit agent-forge-verify-xpx6j"
+GATE_HINT=$release_commit gate_refuses "a tag moved since the push event" "not $release_commit of the push event" v1.2.3 \
+  "$release_commit agent-forge-verify-xpx6j"
+rm -rf "$gate_dir"
 
 # The publish step of agent-forge-verify, with a crane stub that returns the manifest in $MANIFEST for the image staged
 # inside the Pod, by digest only, and records each copy to the scratch registry. The Pod paths move into a temporary
@@ -755,7 +911,7 @@ if command -v argo >/dev/null; then
   # One run: resource-sync and app-remove reference env-cleanup templates.
   if argo lint --offline charts/delivery/files/{app-build-v2,app-deploy,app-remove,app-deploy-eb,app-remove-eb,app-deploy-vmss,app-remove-vmss,resource-sync,env-cleanup}.yaml >/dev/null; then
     pass "argo lint accepts the WorkflowTemplates"; else fail "argo lint accepts the WorkflowTemplates"; fi
-  if argo lint --offline charts/ci/files/*-verify.yaml >/dev/null; then
+  if argo lint --offline charts/ci/files/*-verify.yaml charts/ci/files/agent-forge-release.yaml >/dev/null; then
     pass "argo lint accepts the CI WorkflowTemplates"; else fail "argo lint accepts the CI WorkflowTemplates"; fi
 else
   echo "skip argo lint (argo CLI not installed)"
