@@ -452,11 +452,20 @@ spec:
       expression: "has(object.spec) ? object.spec : {}"
     - name: fields
       expression: "request.operation == 'CREATE' ? ['workflowTemplateRef', 'arguments'] : ['workflowTemplateRef', 'arguments', 'shutdown', 'suspend']"
+    {{- /* The template that each Sensor account may start here: the release Sensor's account the release, and with the
+    GitHub App the commit status Sensor's account the commit status. Each has create on Workflows in this namespace. */}}
+    - name: sensorTemplates
+      expression: "{'system:serviceaccount:{{ .Release.Namespace }}:ci-sensor': 'agent-forge-release'{{ if include "ci.githubApp" . }}, 'system:serviceaccount:{{ .Release.Namespace }}:ci-status-sensor': 'ci-status'{{ end }}}"
   validations:
     - expression: "variables.spec.all(k, k in variables.fields)"
       messageExpression: "'A Workflow here sets only spec.workflowTemplateRef and spec.arguments, not: ' + variables.spec.filter(k, !(k in variables.fields)).join(', ')"
     - expression: "has(variables.spec.workflowTemplateRef) && variables.spec.workflowTemplateRef.all(k, k == 'name')"
       message: A Workflow here references a WorkflowTemplate of this namespace by name.
+    - expression: >-
+        request.operation != 'CREATE' || !(request.userInfo.username in variables.sensorTemplates)
+        || (has(variables.spec.workflowTemplateRef) && has(variables.spec.workflowTemplateRef.name)
+        && variables.spec.workflowTemplateRef.name == variables.sensorTemplates[request.userInfo.username])
+      messageExpression: "request.userInfo.username + ' starts only WorkflowTemplate ' + variables.sensorTemplates[request.userInfo.username] + ' here'"
     # Arguments reach the controller's template substitution, as step outputs do (templates/task-results.yaml).
     - expression: "!has(variables.spec.arguments) || variables.spec.arguments.all(k, k == 'parameters')"
       message: A Workflow here carries parameter arguments only, no artifacts.

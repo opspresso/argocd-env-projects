@@ -1,6 +1,15 @@
 {{- if include "ci.githubApp" . }}
 {{- if not (regexMatch "^arn:[a-z-]+:iam::[0-9]{12}:role/(.*/)?agent-release-github-app$" .Values.githubApp.secretsRoleArn) }}{{ fail "githubApp.secretsRoleArn must name role agent-release-github-app: policy agent-release-secret-stores pins that name" }}{{ end }}
 {{- $ns := .Values.release.namespace }}
+{{- /* The App IDs as decimal strings. A YAML number in a values file reaches the template as a float, which toString
+writes as 6.177705e+06; GitHub refuses that ID in the JWT and the token URL. */}}
+{{- $appIds := dict }}
+{{- range $key := list "id" "installationId" }}
+{{- $value := index $.Values.githubApp $key }}
+{{- if kindIs "float64" $value }}{{ $value = int64 $value }}{{ end }}
+{{- if not (regexMatch "^[1-9][0-9]*$" (toString $value)) }}{{ fail (printf "githubApp.%s must be a positive integer, not %v" $key $value) }}{{ end }}
+{{- $_ := set $appIds $key (toString $value) }}
+{{- end }}
 {{- $region := index (splitList "." .Values.release.registry) 3 }}
 # The store of the App private key alone: role agent-release-github-app reads that secret only, and policy
 # agent-release-secret-stores admits the role in this store only. The checkout key stays in store agent-release.
@@ -42,8 +51,8 @@ metadata:
   name: ci-github-app
   namespace: {{ $ns }}
 data:
-  id: {{ .Values.githubApp.id | toString | quote }}
-  installation-id: {{ .Values.githubApp.installationId | toString | quote }}
+  id: {{ $appIds.id | quote }}
+  installation-id: {{ $appIds.installationId | quote }}
   github_app.py: |
     {{- .Files.Get "files/github_app.py" | nindent 4 }}
 ---

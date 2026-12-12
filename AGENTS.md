@@ -156,6 +156,7 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   a Secret volume goes only to the account in `secretReaders`; and no Pod reads a Secret through env or a projected volume, is
   placed by `nodeName`, or gets an ephemeral container. Policy `agent-release-workflows` keeps each Workflow there to
   `workflowTemplateRef` (name only) and `arguments` (parameters with `name`, `value` and `default` only and no double brace;
+  a Sensor account creates only its own template: `ci-sensor` `agent-forge-release`, `ci-status-sensor` `ci-status`;
   an update may add only `shutdown` or `suspend`, and a finished Workflow stays finished: `argo retry` would create the failed
   Pods again under their names, on the node of the failed attempt, so use `argo resubmit`). Policy
   `agent-release-secret-stores` has a table of each release secrets role and its one SecretStore (`agent-release-secrets`:
@@ -176,7 +177,8 @@ This repository is the GitOps home of the apps that Agent Runway deploys. The co
   namespace, starts Workflow `ci-status`, and passes only the namespace, name and `sha`, each through an anchored filter. Workflow
   `ci-status` (account `ci-status`) holds mutex `ci-status-<sha>` and stays 10 minutes after success, 3 days after failure. Its `read`
   container (token from `kube-api`) checks the repository, the namespace, the name, `workflowTemplateRef`, the `sha` argument and the
-  exact `ci.opspresso.com/` labels, takes the newest verify Workflow of the commit, and maps its phase to a fixed state and description
+  exact `ci.opspresso.com/` labels, takes the newest verify Workflow of each `event` and `base` of the commit, posts the worst of them
+  (failure, error, not finished, success), and maps its phase to a fixed state and description
   (never `status.message`); the link uses only the checked namespace and name. Its `post` container alone mounts the App key
   (`secretReaders` of policy `agent-release-pods`) and posts with a one-repository `statuses: write` token that it revokes at the end.
   A container with the App key is an init container (`post`, and `propose` below), and the main container of its Pod runs `true`

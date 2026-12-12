@@ -20,8 +20,7 @@
 {{- join "," $namespaces -}}
 {{- end }}
 
-{{- /* The Pod template of every Sensor: ServiceAccount ci-sensor, non-root, no privilege. */}}
-{{- /* The Pod of a Sensor that runs as ServiceAccount <context>. */}}
+{{- /* The Pod of a Sensor that runs as ServiceAccount <context>: non-root, no privilege. */}}
 {{- define "ci.sensorTemplate" -}}
 serviceAccountName: {{ . }}
 metadata:

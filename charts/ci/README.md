@@ -407,7 +407,10 @@ App 개인 키는 SecretStore `agent-release-github-app`이 역할 `githubApp.se
   2. `spec.workflowTemplateRef`가 정확히 `{name: <저장소>-verify}`입니다.
   3. `sha` argument가 Sensor가 넘긴 commit과 같습니다.
   4. `ci.opspresso.com/` label이 template이 붙이는 `repo`·`pipeline: verify`·`sha` 세 개와 정확히 같습니다.
-- 같은 commit의 verify Workflow 중 가장 나중에 만든 Workflow의 현재 phase를 게시합니다. 이전 실행의 결과가 새 실행의 결과를 덮어쓰지 않습니다.
+- 같은 commit의 verify Workflow를 `event`·`base` 인자별로 묶고, 묶음마다 가장 나중에 만든 Workflow만 봅니다. 이전 실행의 결과가 새 실행의 결과를 덮어쓰지 않습니다.
+- 그중 가장 나쁜 결과를 게시합니다. 순서는 failure, error, 끝나지 않음(pending), success입니다. 같은 commit이라도 push와 pull request,
+  또는 base가 다른 pull request는 검사 범위가 다를 수 있습니다. 그래서 느슨한 실행의 success가 엄격한 실행의 failure를 가리지 않습니다.
+- 실패한 묶음은 같은 `event`·`base`로 다시 실행해 통과해야 success가 됩니다. base를 바꾼 pull request는 이전 base의 실패가 남으므로 새 commit을 push합니다.
 
   | phase | state | description |
   | --- | --- | --- |

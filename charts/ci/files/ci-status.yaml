@@ -93,7 +93,7 @@ spec:
             name: ci-github-app
             items: [{key: github_app.py, path: github_app.py}]
       initContainers:
-        # Decides what to post: the state of the newest verify Workflow of the commit that ci-sensor made.
+        # Decides what to post from the verify Workflows of the commit: those that pass the checks below.
         - name: read
           image: alpine/k8s:1.37.1
           command: [bash, -euo, pipefail, -c]
@@ -120,9 +120,15 @@ spec:
               name=$(jq -r '.spec.arguments.parameters[] | select(.name == "repo") | .value | split("/") | last' /tmp/workflow.json)
               kubectl get workflows.argoproj.io --namespace="$NAMESPACE" --output=json \
                 --selector="ci.opspresso.com/repo=$name,ci.opspresso.com/pipeline=verify,ci.opspresso.com/sha=$SHA" > /tmp/workflows.json
-              # The newest of them decides; an older run never overwrites a newer one.
+              # The newest run of each event and base counts: an older run never overwrites a newer one. One commit can run
+              # a stricter check set on a push than on a pull request, or against another base, so the worst of these runs
+              # decides (failure, error, not finished, success), and the newest run of that kind is the link.
               jq -e --arg repositories "$REPOSITORIES" --arg namespace "$NAMESPACE" --arg sha "$SHA" --arg url "$WORKFLOWS_URL" "
-                [.items[] | $CHECK] | sort_by(.metadata.creationTimestamp, .metadata.name) | last // empty
+                [.items[] | $CHECK]
+                | group_by(.spec.arguments.parameters // [] | map(select(.name == \"event\" or .name == \"base\") | [.name, (.value // \"\")]) | sort)
+                | map(sort_by(.metadata.creationTimestamp, .metadata.name) | last)
+                | group_by({Failed: 0, Error: 1, Succeeded: 3}[.status.phase // \"\"] // 2) | first // empty
+                | sort_by(.metadata.creationTimestamp, .metadata.name) | last
                 | (.status.phase // \"\") as \$phase
                 | {
                     repository: (.spec.arguments.parameters[] | select(.name == \"repo\") | .value),
